@@ -2,6 +2,7 @@
 # test/import_health_test.rb
 # Unit tests for ImportHealth helpers without SketchUp runtime.
 
+require 'json'
 require 'minitest/autorun'
 
 module UI
@@ -103,5 +104,135 @@ class ImportHealthTest
     assert_includes UI.last_message,'QA contract: READY'
     assert_includes UI.last_message,'Imported the retained page.'
     refute_includes UI.last_message,'Picture clipping or overlap remains unverified'
+  end
+
+  def test_show_renders_symbol_keyed_text_entity_counts_and_resolved_scale
+    H.record!({
+      :pages => 1,
+      :edges => 24,
+      :text => 14,
+      :layers => ['PDF'],
+      :text_mode => :text3d,
+      :actual_text_entity_types => {
+        :count => 14,
+        :entity_type => '3d_text'
+      },
+      :resolved_scale => {
+        :factor => 48.0,
+        :notation => '1/4" = 1\'-0"',
+        :source => 'titleblock'
+      },
+      :import_contract_ready => { :ready => true }
+    }, 'fictional-symbol.pdf')
+
+    H.show
+    assert_includes UI.last_message, 'Text entities: 14 as 3d_text'
+    assert_includes UI.last_message, 'Scale: 1/4" = 1\'-0" (titleblock)'
+    refute_includes UI.last_message, 'Scale: not resolved'
+  end
+
+  def test_show_renders_json_deserialized_string_keyed_text_entity_counts_and_resolved_scale
+    entity_info = JSON.parse(JSON.generate({
+      :count => 19,
+      :entity_type => 'labels'
+    }))
+    resolved_scale = JSON.parse(JSON.generate({
+      :factor => 96.0,
+      :notation => '1/8" = 1\'-0"',
+      :source => 'dimension_crosscheck'
+    }))
+
+    H.record!({
+      :pages => 1,
+      :edges => 30,
+      :text => 19,
+      :layers => ['PDF'],
+      :text_mode => :labels,
+      :actual_text_entity_types => entity_info,
+      :resolved_scale => resolved_scale,
+      :import_contract_ready => { 'ready' => true }
+    }, 'fictional-json.pdf')
+
+    H.show
+    assert_includes UI.last_message, 'Text entities: 19 as labels'
+    assert_includes UI.last_message, 'Scale: 1/8" = 1\'-0" (dimension_crosscheck)'
+    refute_includes UI.last_message, 'Scale: not resolved'
+  end
+
+  def test_show_string_keyed_fallbacks_for_text_mode_and_scale_defaults
+    H.record!({
+      :pages => 1,
+      :edges => 10,
+      :text => 3,
+      :layers => [],
+      :text_mode => :text3d,
+      :actual_text_entity_types => { 'count' => 3 },
+      :resolved_scale => { 'factor' => 16.0 },
+      :import_contract_ready => { :ready => true }
+    }, 'fictional-fallback.pdf')
+
+    H.show
+    assert_includes UI.last_message, 'Text entities: 3 as text3d'
+    assert_includes UI.last_message, 'Scale: 16.0 (resolved)'
+    refute_includes UI.last_message, 'Scale: not resolved'
+  end
+
+  def test_show_omits_zero_count_text_entities_and_reports_unresolved_scale_for_string_keys
+    H.record!({
+      :pages => 1,
+      :edges => 10,
+      :text => 0,
+      :layers => [],
+      :text_mode => :text3d,
+      :actual_text_entity_types => { 'count' => 0, 'entity_type' => '3d_text' },
+      :resolved_scale => { 'factor' => nil, 'notation' => '1:10' },
+      :import_contract_ready => { :ready => true }
+    }, 'fictional-empty.pdf')
+
+    H.show
+    refute_includes UI.last_message, 'Text entities:'
+    assert_includes UI.last_message, 'Scale: not resolved (use Scale to Real Dimensions if needed)'
+  end
+
+  def test_show_renders_qa_report_normalized_actual_text_entity_types_and_resolved_scale
+    require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/qa_report'
+    q = BlueCollarSystems::PDFVectorImporter::QAReport
+    stats = {
+      :pages => 1,
+      :primitives => 12,
+      :edges => 10,
+      :text => 2,
+      :layers => ['PDF'],
+      :text_mode => :labels,
+      :peak_mb => 1.0,
+      :ownership_bookkeeping => {},
+      :result_status => 'success',
+      :requested_pages => [1],
+      :retained_pages => [1],
+      :resolved_scale => {
+        :factor => 48.0,
+        :notation => '1/4" = 1\'-0"',
+        :source => 'titleblock',
+        :confidence => 0.95
+      },
+      :source_provenance_objects => [
+        { :created_entity_type => 'native_label' },
+        { :created_entity_type => 'native_label' }
+      ]
+    }
+    report = q.build_from_stats('fictional-normalized.pdf', {}, stats)
+    extra = report[:extra]
+    assert_equal 2, extra[:actual_text_entity_types]['count']
+    assert_equal 48.0, extra[:resolved_scale]['factor']
+
+    stats[:actual_text_entity_types] = extra[:actual_text_entity_types]
+    stats[:resolved_scale] = extra[:resolved_scale]
+    stats[:import_contract_ready] = { :ready => true }
+    H.record!(stats, 'fictional-normalized.pdf')
+
+    H.show
+    assert_includes UI.last_message, 'Text entities: 2 as labels'
+    assert_includes UI.last_message, 'Scale: 1/4" = 1\'-0" (titleblock)'
+    refute_includes UI.last_message, 'Scale: not resolved'
   end
 end
