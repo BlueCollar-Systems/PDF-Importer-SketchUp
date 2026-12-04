@@ -217,6 +217,13 @@ jobs:
           ruby test/outline_definition_counts_cache_test.rb
           ruby test/process_memory_reader_test.rb
           ruby test/item_raster_background_render_test.rb
+          # Release-gate parity tests (mirrored from auto-release.yml)
+          ruby test/dependency_resolver_test.rb
+          ruby test/mesh_text_height_faithful_test.rb
+          ruby test/mesh_text_scaling_test.rb
+          ruby test/open_gate_file_missing_salvage_test.rb
+          ruby test/source_provenance_test.rb
+          ruby test/text_mode_routing_test.rb
 
   poppler-prune:
     runs-on: ubuntu-latest

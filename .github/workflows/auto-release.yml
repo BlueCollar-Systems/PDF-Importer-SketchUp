@@ -315,7 +315,7 @@ jobs:
       - name: Run release gate tests
         run: |
           set -e
-          python3 tools/check_su2017_ruby_compat.py extracted/sketchup_ext
+          python3 tools/check_su2017_ruby_compat.py extracted/sketchup_ext test
           python3 tools/test_prune_poppler_bundle.py
           python3 tools/test_release_safety.py
           python3 -m unittest tools.test_poppler_runtime_contract tools.test_workflow_poppler_contract tools.test_complete_github_release tools.test_skp_probe_lock_contract

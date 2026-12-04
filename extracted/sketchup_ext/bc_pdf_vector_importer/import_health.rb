@@ -121,9 +121,12 @@ module BlueCollarSystems
         end
 
         entity_info = snap[:actual_text_entity_types]
-        if entity_info.is_a?(Hash) && entity_info[:count].to_i > 0
-          bucket = entity_info[:entity_type] || entity_info['entity_type'] || snap[:text_mode]
-          lines << "Text entities: #{entity_info[:count] || entity_info['count']} as #{bucket}"
+        if entity_info.is_a?(Hash)
+          count = (entity_info[:count] || entity_info['count']).to_i
+          if count > 0
+            bucket = entity_info[:entity_type] || entity_info['entity_type'] || snap[:text_mode]
+            lines << "Text entities: #{count} as #{bucket}"
+          end
         end
 
         perf_hint = snap[:performance_hint].to_s.strip
@@ -133,10 +136,11 @@ module BlueCollarSystems
         end
 
         scale = snap[:resolved_scale]
-        if scale.is_a?(Hash) && scale[:factor]
+        scale_factor = scale.is_a?(Hash) ? (scale[:factor] || scale['factor']) : nil
+        if scale_factor
           notation = scale[:notation] || scale['notation']
-          factor = scale[:factor] || scale['factor']
-          lines << "Scale: #{notation || factor} (#{scale[:source] || scale['source'] || 'resolved'})"
+          source = scale[:source] || scale['source'] || 'resolved'
+          lines << "Scale: #{notation || scale_factor} (#{source})"
         else
           lines << 'Scale: not resolved (use Scale to Real Dimensions if needed)'
         end
