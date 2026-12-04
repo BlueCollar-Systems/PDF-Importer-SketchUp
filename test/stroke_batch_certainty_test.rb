@@ -487,6 +487,77 @@ class StrokeBatchCertaintyTest < Minitest::Test
     end
   end
 
+  # Records every flush checkpoint: its phase and, for the vertex lookup,
+  # the query index it ran at.
+  class RecordingController
+    attr_reader :phases, :query_indexes
+    def initialize
+      @phases = Hash.new(0)
+      @query_indexes = []
+    end
+    def checkpoint!(stage, detail)
+      return unless stage == :stroke_edge_flush
+      @phases[detail[:phase]] += 1
+      if [:vertex_query, :vertex_witness].include?(detail[:phase])
+        @query_indexes << detail[:query_index]
+      end
+    end
+    def total
+      @phases.values.inject(0) { |sum, count| sum + count }
+    end
+  end
+
+  # SketchUp 2017-2021 (no Entities#build) look up nearby vertices for every
+  # source point in 27 grid cells. A checkpoint per cell made 3,000 six-point
+  # strokes cost 516,095 checkpoints (10-11 s with the real controller).
+  # Sparse points now cost one lookup checkpoint each, at query 0.
+  def test_legacy_vertex_lookup_checkpoints_per_64_queries_not_per_grid_cell
+    controller = RecordingController.new
+    entities, builder, style = fixture(controller)
+    strokes = 40
+    points = 6
+    strokes.times do |i|
+      pts = (0...points).map { |k| p3(i * 0.37 + k * 0.011, (k.even? ? 0 : 0.05) + i * 0.013) }
+      queue(builder, entities, pts, style)
+    end
+    assert flush(builder)
+    assert_equal strokes, entities.native_calls
+    assert_equal 0, entities.build_calls
+    source_points = strokes * points
+    # One checkpoint per lookup; a checkpoint per grid cell would be 27x.
+    assert_equal source_points, controller.phases[:vertex_query]
+    assert_equal 0, controller.phases[:vertex_witness]
+    assert_operator controller.total, :<=, 3 * source_points,
+                    "flush ran #{controller.total} checkpoints for #{source_points} points: " \
+                    "#{controller.phases.inspect}"
+  end
+
+  # Esc and the window heartbeat must still be reached inside one lookup
+  # that has to walk a dense cluster: every query (grid cell, candidate
+  # position, witness) counts, and a checkpoint runs at every 64th.
+  def test_dense_vertex_lookup_still_checkpoints_every_64_queries
+    controller = RecordingController.new
+    _entities, builder, _style = fixture(controller)
+    cluster = 300
+    edges = (0...cluster).map do |i|
+      edge = WitnessEdge.new(p3(0.0001 + (i % 20) * 0.00004, 0.0001 + (i / 20) * 0.00005),
+                             p3(5 + i, 5))
+      # The edge was live when observed; its vertex has since gone away.
+      edge.start.live = false
+      edge.end.live = false
+      edge
+    end
+    index = builder.send(:index_stroke_vertices!, {}, edges)
+    assert_equal cluster, index[[0, 0, 0]].length
+    controller.query_indexes.clear
+    found = builder.send(:nearby_stroke_vertices, index, [0.0005, 0.0005, 0.0])
+    assert_empty found
+    # 27 grid cells + 300 positions + 300 witnesses = 627 queries, so the
+    # longest run without a checkpoint is 63 queries.
+    expected = (0...627).step(64).to_a
+    assert_equal expected, controller.query_indexes
+  end
+
   def test_exact_collinear_coalescing_preserves_complete_source
     entities, builder, style = fixture
     entities.response = proc { |es, _points| [es.append_edge(p3(0), p3(2))] }

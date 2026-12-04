@@ -1312,12 +1312,14 @@ module BlueCollarSystems
         cell = stroke_vertex_cell(point)
         radius_squared = STROKE_VERTEX_SEARCH_RADIUS ** 2
         found = []
+        # Each grid cell, candidate position and witness is one query, counted
+        # once, so a checkpoint runs at query 0, 64, 128... of every lookup.
         queries = 0
         (-1..1).each do |x|
           (-1..1).each do |y|
             (-1..1).each do |z|
               run_checkpoint!(:stroke_edge_flush, :phase => :vertex_query,
-                              :query_index => queries)
+                              :query_index => queries) if queries % 64 == 0
               queries += 1
               points = index[[cell[0] + x, cell[1] + y, cell[2] + z]]
               next unless points
