@@ -2,7 +2,7 @@
 
 Import PDF vector drawings as **native SketchUp** geometry (`.skp`). SketchUp **2017** Make through current Pro is in scope; large sheets are **slow**. Accuracy over speed hacks; no dropped geometry. Do not drop this host or merge it into another importer runtime.
 
-This repository is [BlueCollar-Systems/PDF-Importer-SketchUp](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp). Local folder: `C:\1PDF-Importer-SketchUp`. Orgs: **BlueCollar-Systems** (this repo) and **BlueCollarSys-0628** (private Tag QC, separate product).
+This repository is [BlueCollar-Systems/PDF-Importer-SketchUp](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp). Local folder: `C:\1PDF-Importer-SketchUp`. Org: **BlueCollar-Systems** (this repo, and the private BlueCollar Tag Logic repo, a separate product).
 
 Read **[AGENTS.md](AGENTS.md)** before any text-mode or fallback change.
 
@@ -16,7 +16,7 @@ Ask the owner for the hub and Desktop `PDFTest Files` (import outputs live there
 
 - Requested text mode is the deliverable. Wrong position/angle/size is an in-mode transform bug — do not switch representation to hide it. Finite closest ladders are in `AGENTS.md` / `.cursor/rules/text-mode-fidelity.mdc`.
 - Website badges = **GitHub Releases**, not feature branches.
-- Branding: **BlueCollar Systems**. Native CAD on the shop machine uses the shared `native-cad` lock in `C:\BlueCollar-Shared\locks` (`C:\BlueCollar-Shared\bc_lock.py`); do not kill another worker's host.
+- Branding: **BlueCollar Systems**. On the shop machine, if `C:\BlueCollar-Shared\bin\bc_lock.py` exists, take the shared `native-cad` lock with it before native CAD runs; otherwise run only one heavy job at a time. Do not kill another worker's host.
 - Default: no commit/push/release without owner **GO** in the Q&A hub.
 
 ```powershell
