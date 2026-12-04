@@ -148,4 +148,94 @@ class DependencyResolverTest < Minitest::Test
       end
     end
   end
+
+  def with_copied_bundled_runtime
+    Dir.mktmpdir('bc_dep_upgrade') do |tmpdir|
+      FileUtils.cp_r(File.join(SOURCE_DIR, 'Library'), tmpdir)
+      FileUtils.cp_r(File.join(SOURCE_DIR, 'share'), tmpdir)
+      FileUtils.cp(
+        File.join(SOURCE_DIR, 'poppler-runtime-manifest.json'),
+        File.join(tmpdir, 'poppler-runtime-manifest.json')
+      )
+
+      orig_support = @resolver.method(:support_dir)
+      orig_windows = @resolver.method(:windows?)
+      orig_launch = @resolver.method(:bundled_executable_launchable?)
+      orig_datadir = ENV['POPPLER_DATADIR']
+      orig_verified = @resolver.instance_variable_get(:@verified_bundled_runtime_root)
+      orig_reason = @resolver.instance_variable_get(:@bundled_runtime_unavailable_reason)
+      orig_warned = @resolver.instance_variable_get(:@warned_legacy_bin_roots)
+      orig_trusted = @resolver.instance_variable_get(:@trusted_runtime_tree)
+
+      begin
+        @resolver.define_singleton_method(:support_dir) { tmpdir }
+        @resolver.define_singleton_method(:windows?) { true }
+        @resolver.define_singleton_method(:bundled_executable_launchable?) { |_path| true }
+        @resolver.instance_variable_set(:@verified_bundled_runtime_root, nil)
+        @resolver.instance_variable_set(:@bundled_runtime_unavailable_reason, nil)
+        @resolver.instance_variable_set(:@warned_legacy_bin_roots, nil)
+        @resolver.instance_variable_set(:@trusted_runtime_tree, nil)
+        yield tmpdir
+      ensure
+        @resolver.define_singleton_method(:support_dir, orig_support)
+        @resolver.define_singleton_method(:windows?, orig_windows)
+        @resolver.define_singleton_method(:bundled_executable_launchable?, orig_launch)
+        @resolver.instance_variable_set(:@verified_bundled_runtime_root, orig_verified)
+        @resolver.instance_variable_set(:@bundled_runtime_unavailable_reason, orig_reason)
+        @resolver.instance_variable_set(:@warned_legacy_bin_roots, orig_warned)
+        @resolver.instance_variable_set(:@trusted_runtime_tree, orig_trusted)
+        if orig_datadir.nil?
+          ENV.delete('POPPLER_DATADIR')
+        else
+          ENV['POPPLER_DATADIR'] = orig_datadir
+        end
+      end
+    end
+  end
+
+  def test_upgrade_over_legacy_bin_directory_keeps_verified_runtime_ready
+    with_copied_bundled_runtime do |tmpdir|
+      # Simulate SketchUp Extension Manager unzipping a new RBZ over an older
+      # install that left a legacy top-level bin/ directory behind.
+      legacy_bin = File.join(tmpdir, 'bin')
+      FileUtils.mkdir_p(legacy_bin)
+      %w[pdftocairo.exe pdftotext.exe pdffonts.exe legacy.dll].each do |name|
+        File.write(File.join(legacy_bin, name), 'stale legacy payload')
+      end
+
+      assert @resolver.bundled_bin_ready?,
+             'leftover legacy bin/ from an older RBZ must not disable verified Library/bin'
+      assert_nil @resolver.bundled_runtime_unavailable_reason
+
+      expected_bin_dir = File.join(tmpdir, 'Library', 'bin')
+      assert_equal File.join(expected_bin_dir, 'pdftocairo.exe'), @resolver.find_pdftocairo
+      assert_equal File.join(expected_bin_dir, 'pdftotext.exe'), @resolver.find_pdftotext
+      assert_equal File.join(expected_bin_dir, 'pdffonts.exe'), @resolver.find_pdffonts
+      assert_equal File.join(File.expand_path(tmpdir), 'share', 'poppler'), ENV['POPPLER_DATADIR']
+    end
+  end
+
+  def test_extra_file_inside_library_bin_still_fails_closed
+    with_copied_bundled_runtime do |tmpdir|
+      File.write(File.join(tmpdir, 'Library', 'bin', 'unexpected.dll'), 'unverified')
+
+      refute @resolver.bundled_bin_ready?,
+             'unexpected DLLs inside Library/bin must still fail closed'
+      refute_nil @resolver.bundled_runtime_unavailable_reason
+    end
+  end
+
+  def test_missing_data_file_inside_share_poppler_still_fails_closed
+    with_copied_bundled_runtime do |tmpdir|
+      data_files = Dir.glob(File.join(tmpdir, 'share', 'poppler', '**', '*')).select do |p|
+        File.file?(p)
+      end
+      refute_empty data_files
+      File.delete(data_files.first)
+
+      refute @resolver.bundled_bin_ready?,
+             'damaged/missing Poppler data files must still fail closed'
+      refute_nil @resolver.bundled_runtime_unavailable_reason
+    end
+  end
 end
