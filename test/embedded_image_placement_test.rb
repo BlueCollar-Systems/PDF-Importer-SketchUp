@@ -42,6 +42,10 @@ module Geom
     end
     def self.rotation(*); new; end
     def self.scaling(*); new; end
+    def self.translation(vector)
+      x, y, z = vector.to_a
+      new([1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1])
+    end
   end
 end
 
@@ -116,6 +120,52 @@ module EmbeddedImagePlacementFixture
       @layers = Layers.new
     end
   end
+end
+
+# Host stand-ins for the source-verified picture display copy (design:
+# Codex). Bounds are axis-aligned boxes in page-group coordinates.
+module OpaqueDisplayFixture
+  Point = Struct.new(:x, :y, :z)
+  class Bounds
+    attr_reader :min, :max
+    def initialize(min, max); @min, @max = Point.new(*min), Point.new(*max); end
+    def valid?; true; end
+  end
+  class Drawn
+    attr_reader :bounds
+    def initialize(min, max); @bounds = Bounds.new(min, max); end
+  end
+  class Image
+    attr_accessor :layer, :ignore_transform, :ignore_erase
+    attr_reader :transformation, :pixelwidth, :pixelheight, :persistent_id, :erased, :attributes
+    def initialize(id, transformation, width, height, bounds = nil)
+      @persistent_id = id
+      @transformation = transformation
+      @pixelwidth, @pixelheight = width, height
+      @bounds = bounds
+      @attributes = {}
+      @erased = false
+    end
+    def bounds; @bounds; end
+    def transformation=(value); @transformation = value unless @ignore_transform; end
+    def valid?; !@erased; end
+    def erase!; @erased = true unless @ignore_erase; end
+    def set_attribute(dictionary, key, value); @attributes[[dictionary, key]] = value; end
+    def get_attribute(dictionary, key, default = nil); @attributes.fetch([dictionary, key], default); end
+  end
+  class Entities
+    attr_reader :added
+    attr_accessor :next_display
+    def initialize(items); @items = items; @added = []; end
+    def to_a; @items.dup; end
+    def add_image(path, *rest)
+      image = @next_display || Image.new(900 + @added.length, Geom::Transformation.new, 2, 1)
+      @added << [path, rest, image]
+      @items << image
+      image
+    end
+  end
+  Asset = Struct.new(:page_number, :obj_num, :width, :height, :opaque_display, :appearance_warning)
 end
 
 class EmbeddedImagePlacementTest < Minitest::Test
@@ -252,6 +302,100 @@ class EmbeddedImagePlacementTest < Minitest::Test
 
       assert_equal 0, placed
       assert_equal 0, entities.add_image_calls
+    end
+  end
+  def with_display_fixture
+    with_image do |picture, _entities, _model|
+      importer = BlueCollarSystems::PDFVectorImporter
+      sha = Digest::SHA256.file(picture.file_path).hexdigest
+      placement = Geom::Transformation.new([5,0,0,0,0,5,0,0,0,0,1,0,1,2,0,1])
+      image = OpaqueDisplayFixture::Image.new(41, placement, 2, 1,
+        OpaqueDisplayFixture::Bounds.new([1,2,0], [11,7,0]))
+      image.layer = 'PDF Images'
+      image.set_attribute('BC_PDF_Importer', 'embedded_source_artifact_sha256', 'b' * 64)
+      solid_text = OpaqueDisplayFixture::Drawn.new([3,3,0], [6,5,0.5])
+      far_away = OpaqueDisplayFixture::Drawn.new([40,40,0], [50,50,9])
+      entities = OpaqueDisplayFixture::Entities.new([image, solid_text, far_away])
+      proof = { :path => picture.file_path, :sha256 => sha, :verified_opaque_pixels => 2,
+                :source_image_sha256 => 'b' * 64 }
+      asset = OpaqueDisplayFixture::Asset.new(3, 9, 2, 1, proof, nil)
+      yield importer, entities, image, asset, {}
+    end
+  end
+
+  def test_opaque_display_copy_sits_just_above_overlapping_geometry_with_the_picture_placement
+    with_display_fixture do |importer, entities, image, asset, stats|
+      importer.apply_opaque_image_display!(entities, image, asset, stats)
+      assert_equal 1, entities.added.length
+      path, args, display = entities.added.first
+      assert_equal asset.opaque_display[:path], path
+      assert_equal [1.0, 1.0], args.last(2)
+      depth = 0.5 + BlueCollarSystems::PDFVectorImporter::DecorativeDisplay::IMAGE_GAP
+      expected = (Geom::Transformation.translation([0, 0, depth]) * image.transformation).to_a
+      assert_equal expected, display.transformation.to_a
+      assert_equal 'PDF Images', display.layer
+      assert_equal 'persistent_id:41', display.get_attribute('BC_PDF_Importer', 'opaque_display_for_image')
+      assert_equal asset.opaque_display[:sha256], display.get_attribute('BC_PDF_Importer', 'opaque_display_sha256')
+      row = stats[:opaque_image_displays].fetch(0)
+      assert_equal [3, 'persistent_id:41', 'persistent_id:900', 2], row.values_at(:page, :source_image, :display_image, :verified_opaque_pixels)
+      assert_in_delta depth, row[:depth], 1.0e-12
+      assert_nil stats[:embedded_appearance_warnings]
+    end
+  end
+
+  def test_opaque_display_copy_is_not_made_when_nothing_overlaps_the_picture
+    with_display_fixture do |importer, _entities, image, asset, stats|
+      alone = OpaqueDisplayFixture::Entities.new([image])
+      importer.apply_opaque_image_display!(alone, image, asset, stats)
+      assert_empty alone.added
+      assert_empty stats
+    end
+  end
+
+  def test_unverified_picture_under_native_geometry_is_listed_not_hidden
+    with_display_fixture do |importer, entities, image, asset, stats|
+      asset.opaque_display = nil
+      asset.appearance_warning = 'Could not compare the picture with the source page: fictional reason'
+      importer.apply_opaque_image_display!(entities, image, asset, stats)
+      assert_empty entities.added
+      row = stats[:embedded_appearance_warnings].fetch(0)
+      assert_equal [3, 9, 'persistent_id:41'], row.values_at(:page, :object_number, :image_id)
+      assert_match(/fictional reason/, row[:reason])
+    end
+  end
+
+  def test_changed_or_foreign_display_pixels_never_reach_the_host
+    with_display_fixture do |importer, entities, image, asset, stats|
+      asset.opaque_display = asset.opaque_display.merge(:sha256 => 'c' * 64)
+      importer.apply_opaque_image_display!(entities, image, asset, stats)
+      asset.opaque_display = asset.opaque_display.merge(:sha256 => Digest::SHA256.file(asset.opaque_display[:path]).hexdigest,
+                                                        :source_image_sha256 => 'd' * 64)
+      importer.apply_opaque_image_display!(entities, image, asset, stats)
+      assert_empty entities.added
+      reasons = stats[:embedded_appearance_warnings].map { |row| row[:reason] }
+      assert_match(/pixels changed/, reasons[0])
+      assert_match(/different placed picture/, reasons[1])
+    end
+  end
+
+  def test_host_losing_the_display_placement_erases_the_copy_and_keeps_the_page
+    with_display_fixture do |importer, entities, image, asset, stats|
+      entities.next_display = OpaqueDisplayFixture::Image.new(77, Geom::Transformation.new, 2, 1)
+      entities.next_display.ignore_transform = true
+      importer.apply_opaque_image_display!(entities, image, asset, stats)
+      assert entities.added.first.last.erased
+      assert_nil stats[:opaque_image_displays]
+      assert_match(/lost its source pixels or affine placement/, stats[:embedded_appearance_warnings].fetch(0)[:reason])
+    end
+  end
+
+  def test_display_copy_that_cannot_be_erased_stops_the_page
+    with_display_fixture do |importer, entities, image, asset, stats|
+      entities.next_display = OpaqueDisplayFixture::Image.new(78, Geom::Transformation.new, 3, 1)
+      entities.next_display.ignore_erase = true
+      assert_raises(BlueCollarSystems::PDFVectorImporter::ImportRunControl::RollbackFailure) do
+        importer.apply_opaque_image_display!(entities, image, asset, stats)
+      end
     end
   end
 end

@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'tmpdir'
 require 'zlib'
 
@@ -967,6 +968,85 @@ class EmbeddedImageExtractorTest < Minitest::Test
       extractor.ghostscript_executable = __FILE__
       asset = extractor.extract_page(1).first
       refute_placeable_with_error(asset, 'not supported for soft-mask compositing')
+    end
+  end
+
+  # A fictional uniform 8x8 RGB JPEG (decodes to 255,97,96).
+  DISPLAY_JPEG = (
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB' \
+    'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEB' \
+    'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAIAAgDASIA' \
+    'AhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEB' \
+    'AQAAAAAAAAAAAAAAAAAACAr/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCgAAnU' \
+    '8P/Z'
+  ).unpack('m').first
+  # Every row: one half-transparent column, one clear column, six opaque.
+  DISPLAY_MASK_ROW = [128, 0, 255, 255, 255, 255, 255, 255].freeze
+
+  # Earlier black paint under the picture's top rows, the picture, then
+  # later blue paint over one opaque bottom-row pixel.
+  def display_stamp_pdf(dir, name, media_box = '0 0 200 100')
+    stream = SyntheticPdfBuilder.method(:stream_object)
+    image = stream.call('/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB ' \
+                        '/BitsPerComponent 8 /Filter /DCTDecode /SMask 6 0 R', DISPLAY_JPEG)
+    mask = stream.call('/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray ' \
+                       '/BitsPerComponent 8', (DISPLAY_MASK_ROW * 8).pack('C*'))
+    page = '0 0 0 rg 4 6 2 2 re f q 8 0 0 8 0 0 cm /Pic Do Q 0 0 1 rg 2 0 1 1 re f'
+    path = SyntheticPdfBuilder.write_pages(File.join(dir, name), [page], [image, mask], '/Pic 5 0 R', media_box)
+    parser = BlueCollarSystems::PDFVectorImporter::PDFParser.new(path)
+    parser.parse
+    parser
+  end
+
+  def extract_display_stamp(parser, dir)
+    gs = available_ghostscript
+    skip 'Ghostscript is not available on this machine' unless gs
+    extractor = BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor.new(parser, dir)
+    extractor.ghostscript_executable = gs
+    extractor.extract_page(1).fetch(0)
+  end
+
+  def display_rgba(asset, dir)
+    raw = File.join(dir, 'display-check.rgba')
+    BlueCollarSystems::PDFVectorImporter::PngCropper.prepare_rgba!(asset.opaque_display[:path], raw, false)
+    File.binread(raw).bytes.each_slice(4).to_a
+  end
+
+  # Design: Codex (a61e131), adapted to the Ghostscript decode.
+  def test_masked_picture_display_copy_keeps_only_pixels_the_page_shows
+    Dir.mktmpdir('su_display_copy_') do |dir|
+      asset = extract_display_stamp(display_stamp_pdf(dir, 'fictional-stamp.pdf'), dir)
+      assert_nil asset.placement_error
+      assert_nil asset.appearance_warning
+      picture = decoded_rgba_bytes(asset, dir).each_slice(4).to_a
+      proof = asset.opaque_display
+      # 48 opaque pixels, less the one later blue paint covers.
+      assert_equal 47, proof[:verified_opaque_pixels]
+      assert_equal Digest::SHA256.file(proof[:path]).hexdigest, proof[:sha256]
+      assert_equal Digest::SHA256.file(asset.file_path).hexdigest, proof[:source_image_sha256]
+      shown = display_rgba(asset, dir)
+      assert_equal 64, shown.length
+      assert_equal 255, shown[0 * 8 + 4][3], 'the picture covers earlier paint, so its pixels go on top'
+      assert_equal picture[0 * 8 + 4], shown[0 * 8 + 4], 'the copy carries the delivered picture pixels'
+      assert_equal 255, shown[4 * 8 + 7][3]
+      assert_equal 0, shown[0][3], 'partly transparent pixels stay on the single native picture'
+      assert_equal 0, shown[1][3]
+      assert_equal 0, shown[7 * 8 + 2][3], 'do not cover later independent paint'
+      metadata = JSON.parse(File.binread(asset.metadata_path))
+      assert_equal 47, metadata['opaque_display']['verified_opaque_pixels']
+      assert_nil metadata['appearance_warning']
+    end
+  end
+
+  def test_masked_picture_without_a_page_comparison_keeps_the_picture_and_says_why
+    Dir.mktmpdir('su_display_refused_') do |dir|
+      parser = display_stamp_pdf(dir, 'fictional-annotated.pdf')
+      parser.stub(:write_image_display_check_copy, proc { |*| raise 'fictional copy failure' }) do
+        failed = extract_display_stamp(parser, dir)
+        assert_nil failed.placement_error
+        assert_nil failed.opaque_display
+        assert_match(/fictional copy failure/, failed.appearance_warning)
+      end
     end
   end
 

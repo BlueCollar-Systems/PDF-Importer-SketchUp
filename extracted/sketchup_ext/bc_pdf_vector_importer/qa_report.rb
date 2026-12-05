@@ -835,6 +835,8 @@ module BlueCollarSystems
           source_glyph_physical_deliveries: Array(stats[:source_glyph_physical_deliveries]).map { |entry| normalize_json(entry) },
           scale_hints: scale_hints_block(stats),
           fill_delivery_failures: Array(telemetry_value(stats, :fill_delivery_failures)),
+          embedded_appearance_warnings: Array(telemetry_value(stats, :embedded_appearance_warnings)).map { |entry| normalize_json(entry) },
+          opaque_image_displays: Array(telemetry_value(stats, :opaque_image_displays)).map { |entry| normalize_json(entry) },
           diagnostics: diagnostics_block(stats, warning_count, degraded_renderers),
           model_3d_intent: model_3d_intent_block(stats),
           model_3d: model_3d_block(stats, opts),
@@ -2813,7 +2815,7 @@ module BlueCollarSystems
         unless embedded_image_display_warnings(stats).empty?
           quality_level = 'review' if %w[high moderate].include?(quality_level)
           signals << 'embedded_image_display_unqualified'
-          actions << 'Picture clipping or overlap remains unverified; compare the pictures with the PDF. See extra.embedded_image_paint_order for image identities and exact reasons.'
+          actions << 'Picture clipping or overlap remains unverified; compare the pictures with the PDF. See extra.embedded_image_paint_order and extra.embedded_appearance_warnings for image identities and exact reasons.'
         end
         lineweights=lineweight_approximation_block(stats)
         if lineweights[:unresolved_path_count] > 0
@@ -2960,6 +2962,18 @@ module BlueCollarSystems
             seen[key] = true
             warnings << warning
           end
+        end
+        # A masked picture whose verified pixels could not be drawn above
+        # overlapping native geometry (main.rb apply_opaque_image_display!).
+        Array(telemetry_value(stats, :embedded_appearance_warnings)).each do |item|
+          next unless item.is_a?(Hash)
+          warning = { :page => telemetry_value(item, :page),
+            :image_id => telemetry_value(item, :image_id) || "object:#{telemetry_value(item, :object_number)}",
+            :reason => telemetry_value(item, :reason), :source_svg_sha256 => nil }
+          key = warning.values_at(:page, :image_id, :reason, :source_svg_sha256)
+          next if seen[key]
+          seen[key] = true
+          warnings << warning
         end
         warnings
       end
@@ -3129,7 +3143,8 @@ module BlueCollarSystems
         end
 
         image_warnings = embedded_image_display_warnings(
-          :embedded_image_paint_order => extra['embedded_image_paint_order'])
+          :embedded_image_paint_order => extra['embedded_image_paint_order'],
+          :embedded_appearance_warnings => extra['embedded_appearance_warnings'])
         unless image_warnings.empty?
           pictures = image_warnings.map { |row| [row[:page], row[:image_id]] }.uniq.length
           pages = image_warnings.map { |row| row[:page].to_i }.select { |page| page > 0 }.uniq.sort
