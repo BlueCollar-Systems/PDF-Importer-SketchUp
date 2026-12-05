@@ -12,7 +12,7 @@ module BlueCollarSystems
       SCALE_LABEL = /\b(SCALE|SC\.?|SCL\.?)\b/i.freeze
       ARCH_SCALE = /(?<![@\w.\/\-xX\u00D7])(\d+(?:\s*[- ]\s*\d+\s*\/\s*\d+|\s*\/\s*\d+|\.\d+)?)\s*(["\u2033]|IN\.?|INCH(?:ES)?)?\s*=\s*(.+)/i.freeze
       RATIO_SCALE = /\b(\d+)\s*:\s*(\d+)\b/.freeze
-      SPACING_EQUATION = /(?<!\w)\d+(?:\.\d+)?\s*(?:(?:EQ\.?|EQUAL|SP\.?|SPA\.?|SPACES?|TREADS?|RISERS?|BARS?|POSTS?|PICKETS?)\s*)*(?:@|[xX\u00D7])\s*[^=]*=\s*[^\s,;)]+(?:\s+\d+\s*\/\s*\d+\s*["\u2033'\u2032]?)?/i.freeze
+      SPACING_EQUATION = /\(?(?<!\w)\d+(?:\.\d+)?\)?\s*(?:[A-Z][A-Z.]*\s*){0,3}?(?:@|[xX\u00D7])\s*[\d\s.\/\-'\"\u2032\u2033]*=\s*[^\s,;)]+(?:\s+\d+\s*\/\s*\d+\s*["\u2033'\u2032]?)?/i.freeze
       DATE_TOKEN = /(?<!\d)\d{1,2}\s*[\/\-]\s*\d{1,2}\s*[\/\-]\s*\d{2,4}(?!\d)/i.freeze
       CLOCK_TIME = /(?<!\d)(?:\d{1,2}\s*:\s*\d{2}\s*:\s*\d{2}(?:\s*(?:AM|PM)\b)?|\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)\b)/i.freeze
       TYPED_NUMBER = /\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\z/.freeze
@@ -218,13 +218,7 @@ module BlueCollarSystems
           return [den.to_f / num.to_f, 0.75]
         end
         if val.is_a?(Hash) && val[:from] && val[:to]
-          return factor_from_arch_match(raw) if raw
-          paper_in = DimensionParser.parse_length_token(val[:from].to_s)
-          real_in = parse_feet_inches_token(val[:to].to_s) ||
-                    DimensionParser.parse_length_token(val[:to].to_s)
-          if paper_in && real_in && paper_in > 0
-            return [real_in / paper_in, 0.85]
-          end
+          return raw ? factor_from_arch_match(raw) : nil
         end
         nil
       end
