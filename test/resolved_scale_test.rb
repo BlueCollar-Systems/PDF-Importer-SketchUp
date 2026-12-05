@@ -4,6 +4,7 @@ require 'minitest/autorun'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/primitives'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/dimension_parser'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/resolved_scale'
+require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/import_run_control'
 
 class ResolvedScaleTest < Minitest::Test
   M = BlueCollarSystems::PDFVectorImporter
@@ -29,6 +30,52 @@ class ResolvedScaleTest < Minitest::Test
     assert_in_delta 48.0, scale.factor, 0.5
   end
 
+  def test_mixed_fraction_and_engineering_scales
+    mixed = M::ResolvedScaleDetect.resolve(
+      page_with_text('1-1/2" = 1\'-0"', [30.0, 3.0], [:scale_like, :titleblock_like])
+    )
+    assert_in_delta 8.0, mixed.factor, 0.01
+
+    eng = M::ResolvedScaleDetect.resolve(
+      page_with_text('1" = 10\'', [30.0, 3.0], [:scale_like, :titleblock_like])
+    )
+    assert_in_delta 120.0, eng.factor, 0.01
+  end
+
+  def test_spacing_and_repeat_count_notes_rejected_as_scale
+    notes = [
+      "10@11=9'-2",
+      "12@11=11'-0",
+      "11@11=10'-1",
+      "8@4=2'-8",
+      "3@4=1'-0",
+      '10 @ 11" = 9\'-2"',
+      '10 SP @ 4" = 3\'-4"',
+      '10 TREADS @ 11" = 9\'-2"',
+      '6X11=5\'-6"',
+      '6 x 11" = 5\'-6"',
+      "11 = 9'-2",
+      'EQ 4 = 12',
+      '4/15/2025 8:30:00 AM'
+    ]
+    notes.each do |note|
+      scale = M::ResolvedScaleDetect.resolve(
+        page_with_text(note, [30.0, 3.0], [:scale_like, :titleblock_like])
+      )
+      assert_equal 'default', scale.source, "expected default for #{note}"
+      assert_equal 0.0, scale.confidence, "expected 0.0 confidence for #{note}"
+      assert_equal 'no_scale_detected', scale.fallback_reason, "expected fallback for #{note}"
+    end
+  end
+
+  def test_spacing_note_on_same_line_preserves_real_scale
+    scale = M::ResolvedScaleDetect.resolve(
+      page_with_text("10@11=9'-2 SCALE: 1/4\" = 1'-0\"", [30.0, 3.0], [:scale_like, :titleblock_like])
+    )
+    assert_in_delta 48.0, scale.factor, 0.01
+    assert_equal 'titleblock', scale.source
+  end
+
   def test_default_when_no_scale_text
     page = M::PageData.new(1, 36.0, 24.0, [], [], [], [])
     scale = M::ResolvedScaleDetect.resolve(page)
@@ -44,5 +91,26 @@ class ResolvedScaleTest < Minitest::Test
       high
     )
     assert_in_delta 50.0, merged[:factor], 0.01
+  end
+
+  def test_orchestrator_merge_stats_does_not_sum_resolved_scale_or_leak_fallback
+    orch = M::ImportRunControl::PageOrchestrator.allocate
+    agg = {}
+    orch.send(:merge_stats!, agg, {
+      :primitives => 100,
+      :resolved_scale => { :factor => 48.0, :notation => '1/4"=1\'-0"', :source => 'titleblock', :confidence => 0.98 }
+    })
+    orch.send(:merge_stats!, agg, {
+      :primitives => 200,
+      :resolved_scale => { :factor => 48.0, :notation => '1/4"=1\'-0"', :source => 'titleblock', :confidence => 0.98 }
+    })
+    orch.send(:merge_stats!, agg, {
+      :primitives => 50,
+      :resolved_scale => { :factor => 1.0, :notation => '1:1', :source => 'default', :confidence => 0.0, :fallback_reason => 'no_scale_detected' }
+    })
+    assert_equal 350, agg[:primitives]
+    assert_in_delta 48.0, agg[:resolved_scale][:factor], 0.001
+    assert_in_delta 0.98, agg[:resolved_scale][:confidence], 0.001
+    assert_nil agg[:resolved_scale][:fallback_reason]
   end
 end

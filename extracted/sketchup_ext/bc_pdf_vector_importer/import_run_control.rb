@@ -1851,7 +1851,9 @@ module BlueCollarSystems
         def merge_stats!(target, source)
           return target unless source.is_a?(Hash)
           source.each do |key, value|
-            if value.is_a?(Numeric)
+            if key.to_s == 'resolved_scale' && value.is_a?(Hash)
+              target[key] = merge_resolved_scale_hash(target[key], value)
+            elsif value.is_a?(Numeric)
               target[key] = target[key].to_f + value
               target[key] = target[key].to_i if target[key] == target[key].to_i
             elsif value.is_a?(Array)
@@ -1864,6 +1866,13 @@ module BlueCollarSystems
             end
           end
           target
+        end
+
+        def merge_resolved_scale_hash(current, candidate)
+          return candidate.dup unless current.is_a?(Hash)
+          cur_conf = (current.key?(:confidence) ? current[:confidence] : current['confidence']).to_f
+          cand_conf = (candidate.key?(:confidence) ? candidate[:confidence] : candidate['confidence']).to_f
+          cand_conf > cur_conf ? candidate.dup : current
         end
       end
     end

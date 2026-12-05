@@ -10,8 +10,11 @@ module BlueCollarSystems
     module ResolvedScaleDetect
 
       SCALE_LABEL = /\b(SCALE|SC\.?|SCL\.?)\b/i.freeze
-      ARCH_SCALE = /(\d+(?:\.\d+)?(?:\s*\/\s*\d+)?)\s*["\u2033]?\s*=\s*(.+)/i.freeze
+      ARCH_SCALE = /(?<![@\w.\/\-xX\u00D7])(\d+(?:\s*[- ]\s*\d+\s*\/\s*\d+|\s*\/\s*\d+|\.\d+)?)\s*(["\u2033]|IN\.?|INCH(?:ES)?)?\s*=\s*(.+)/i.freeze
       RATIO_SCALE = /\b(\d+)\s*:\s*(\d+)\b/.freeze
+      SPACING_EQUATION = /(?<!\w)\d+(?:\.\d+)?\s*(?:(?:EQ\.?|EQUAL|SP\.?|SPA\.?|SPACES?|TREADS?|RISERS?|BARS?|POSTS?|PICKETS?)\s*)*(?:@|[xX\u00D7])\s*[^=]*=\s*[^\s,;)]+(?:\s+\d+\s*\/\s*\d+\s*["\u2033'\u2032]?)?/i.freeze
+      DATE_TOKEN = /(?<!\d)\d{1,2}\s*[\/\-]\s*\d{1,2}\s*[\/\-]\s*\d{2,4}(?!\d)/i.freeze
+      CLOCK_TIME = /(?<!\d)(?:\d{1,2}\s*:\s*\d{2}\s*:\s*\d{2}(?:\s*(?:AM|PM)\b)?|\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)\b)/i.freeze
       TYPED_NUMBER = /\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\z/.freeze
       TYPED_RATIO = /\A(\d+(?:\.\d+)?|\.\d+)\s*:\s*(\d+(?:\.\d+)?|\.\d+)\z/.freeze
       TYPED_FRACTION = /\A(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\z/.freeze
@@ -122,6 +125,12 @@ module BlueCollarSystems
         number.finite? && number > 0.0 ? number : nil
       end
 
+      def without_non_scale_context(raw)
+        text = raw.to_s.gsub(DATE_TOKEN, ' ')
+        text = text.gsub(CLOCK_TIME, ' ')
+        text.gsub(SPACING_EQUATION, ' ').strip
+      end
+
       def resolve(page_data)
         best = nil
 
@@ -129,10 +138,13 @@ module BlueCollarSystems
           raw = (txt.text || '').strip
           next if raw.empty?
 
-          normalized = txt.normalized || raw.upcase
-          parsed = DimensionParser.parse(raw)
-          factor_conf = factor_from_parsed(parsed)
-          factor_conf ||= factor_from_arch_match(raw)
+          scale_text = without_non_scale_context(raw)
+          next if scale_text.empty?
+
+          normalized = scale_text.upcase
+          parsed = DimensionParser.parse(scale_text)
+          factor_conf = factor_from_parsed(parsed, scale_text)
+          factor_conf ||= factor_from_arch_match(scale_text)
           unless factor_conf
             m = normalized.match(RATIO_SCALE)
             if m
@@ -167,11 +179,17 @@ module BlueCollarSystems
       end
 
       def merge_best(current, candidate)
-        return to_hash(candidate) if current.nil?
-        return current if candidate.nil?
+        cand_hash = candidate.is_a?(Hash) ? candidate.dup : to_hash(candidate)
+        return cand_hash if current.nil?
+        return current if cand_hash.nil?
 
-        cur_conf = current.is_a?(Hash) ? current[:confidence].to_f : 0.0
-        return to_hash(candidate) if candidate.confidence > cur_conf
+        cur_conf = if current.is_a?(Hash)
+                     (current.key?(:confidence) ? current[:confidence] : current['confidence']).to_f
+                   else
+                     0.0
+                   end
+        cand_conf = (cand_hash.key?(:confidence) ? cand_hash[:confidence] : cand_hash['confidence']).to_f
+        return cand_hash if cand_conf > cur_conf
 
         current
       end
@@ -190,7 +208,7 @@ module BlueCollarSystems
         out
       end
 
-      def factor_from_parsed(parsed)
+      def factor_from_parsed(parsed, raw = nil)
         return nil unless parsed && parsed.kind == :scale && parsed.value
 
         val = parsed.value
@@ -200,6 +218,7 @@ module BlueCollarSystems
           return [den.to_f / num.to_f, 0.75]
         end
         if val.is_a?(Hash) && val[:from] && val[:to]
+          return factor_from_arch_match(raw) if raw
           paper_in = DimensionParser.parse_length_token(val[:from].to_s)
           real_in = parse_feet_inches_token(val[:to].to_s) ||
                     DimensionParser.parse_length_token(val[:to].to_s)
@@ -214,9 +233,17 @@ module BlueCollarSystems
         m = raw.match(ARCH_SCALE)
         return nil unless m
 
-        paper_in = DimensionParser.parse_length_token(m[1].to_s)
-        real_in = parse_feet_inches_token(m[2].to_s) ||
-                  DimensionParser.parse_length_token(m[2].to_s)
+        paper_tok = m[1].to_s
+        paper_unit = m[2]
+        real_tok = m[3].to_s
+        if paper_unit.nil? && !paper_tok.include?('/') && !raw.match(SCALE_LABEL)
+          return nil
+        end
+
+        paper_in = typed_inches(paper_tok, false) ||
+                   DimensionParser.parse_length_token(paper_tok)
+        real_in = parse_feet_inches_token(real_tok) ||
+                  DimensionParser.parse_length_token(real_tok)
         return nil unless paper_in && real_in && paper_in > 0
 
         [real_in / paper_in, 0.88]
