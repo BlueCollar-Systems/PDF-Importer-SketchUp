@@ -89,6 +89,26 @@ class ResolvedScaleTest < Minitest::Test
     assert_in_delta 12.0, plate_dim.factor, 0.01
   end
 
+  def test_spacing_regex_stays_linear_on_long_letter_runs_and_preserves_word_x_scales
+    ['1 ' + ('A' * 5000), '1 ' + ('X' * 5000), '1 ' + ('A.' * 2500)].each do |payload|
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      cleaned = M::ResolvedScaleDetect.without_non_scale_context(payload)
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      assert_equal payload, cleaned
+      assert elapsed < 0.5, "spacing regex took #{elapsed}s on #{payload.length} chars"
+    end
+
+    assert_in_delta 16.0, M::ResolvedScaleDetect.resolve(
+      page_with_text('2 BOX 3/4" = 1\'-0"', [30.0, 3.0], [:scale_like, :titleblock_like])
+    ).factor, 0.01
+    assert_in_delta 48.0, M::ResolvedScaleDetect.resolve(
+      page_with_text('TYP 2 APPROX 1/4" = 1\'-0"', [30.0, 3.0], [:scale_like, :titleblock_like])
+    ).factor, 0.01
+    assert_in_delta 12.0, M::ResolvedScaleDetect.resolve(
+      page_with_text('DETAIL 2 MAX 1" = 1\'-0"', [30.0, 3.0], [:scale_like, :titleblock_like])
+    ).factor, 0.01
+  end
+
   def test_default_when_no_scale_text
     page = M::PageData.new(1, 36.0, 24.0, [], [], [], [])
     scale = M::ResolvedScaleDetect.resolve(page)
