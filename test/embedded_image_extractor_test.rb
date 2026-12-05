@@ -2,6 +2,7 @@
 
 require 'minitest/autorun'
 require 'tmpdir'
+require 'zlib'
 
 REPO_ROOT = File.expand_path('..', __dir__)
 SRC_ROOT = File.join(REPO_ROOT, 'extracted', 'sketchup_ext')
@@ -819,6 +820,156 @@ class EmbeddedImageExtractorTest < Minitest::Test
       refute cache.key?('cross-page-sentinel')
     end
   end
+
+
+  # A fictional 4x2 RGB JPEG (quality 100, no chroma subsampling). Decoded
+  # samples by libjpeg, row by row: red, green, blue, white / dark,
+  # orange, black, grey.
+  MASKED_JPEG = (
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB' \
+    'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEB' \
+    'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAACAAQDAREA' \
+    'AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA' \
+    'AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3' \
+    'ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm' \
+    'p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA' \
+    'AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx' \
+    'BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK' \
+    'U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3' \
+    'uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5q/4J' \
+    's/tBfHrwZ8J/Hmn+D/jd8XvClhfeJvglq99Y+G/iV4z0KzvNVuv2Hf2RobrU7q20vWrWG41C5htb' \
+    'aKe9mR7maO3gSSVlijC+BwrWrQ4ew+SQq1IZLwxxB4j5Rw1lEako5Xw9lOJ8U+OOIsTleR4BNYTK' \
+    'cuxHEGe55ntfBYClh8NVzjOc1zOpSljcxxdet9VxrhsPT4ir5jToUYZhxRlXDHG/E2OhShHGcRca' \
+    'cccK5JxZxrxdnuKjFV834n4v4qzjN+JuKM/zCeIzXiDiDNMxznNsXi8xx2JxNX//2Q=='
+  ).unpack('m').first
+  MASKED_JPEG_RGB = [[254,0,0],[0,255,1],[0,0,254],[255,255,255],
+                     [9,19,29],[200,100,50],[0,0,0],[128,128,128]].freeze
+  MASK_VALUES = [255,128,0,255,255,255,64,255].freeze
+
+  def available_ghostscript
+    bundled = File.join(SRC_ROOT, 'bc_pdf_vector_importer', 'Ghostscript', 'bin', 'gswin64c.exe')
+    return bundled if Gem.win_platform? && File.file?(bundled)
+    ENV['PATH'].to_s.split(File::PATH_SEPARATOR).map { |dir| File.join(dir, 'gs') }.find { |path| File.executable?(path) }
+  end
+
+  def masked_jpeg_parser(dir, mask_extra = '')
+    builder = SyntheticPdfBuilder
+    # The mask is stored with TIFF Predictor 2, as PDF writers commonly do.
+    deltas = MASK_VALUES.each_slice(4).flat_map do |row|
+      row.each_with_index.map { |value, index| index.zero? ? value : (value - row[index - 1]) & 0xFF }
+    end
+    mask_stream = Zlib::Deflate.deflate(deltas.pack('C*'))
+    objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] ' \
+        '/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>',
+      builder.stream_object('', 'q 40 0 0 20 10 10 cm /Im0 Do Q'),
+      builder.stream_object('/Type /XObject /Subtype /Image /Width 4 /Height 2 ' \
+        '/BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode /SMask 6 0 R', MASKED_JPEG),
+      builder.stream_object('/Type /XObject /Subtype /Image /Width 4 /Height 2 ' \
+        '/BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode ' \
+        '/DecodeParms << /Predictor 2 /Colors 1 /Columns 4 /BitsPerComponent 8 >>' + mask_extra,
+        mask_stream)
+    ]
+    path = builder.write(File.join(dir, 'fictional-masked-stamp.pdf'), objects)
+    parser = BlueCollarSystems::PDFVectorImporter::PDFParser.new(path)
+    parser.parse
+    parser
+  end
+
+  def extract_masked_jpeg(dir, mask_extra = '')
+    gs = available_ghostscript
+    skip 'Ghostscript is not available on this machine' unless gs
+    extractor = BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor
+      .new(masked_jpeg_parser(dir, mask_extra), dir)
+    extractor.ghostscript_executable = gs
+    extractor.extract_page(1)
+  end
+
+  def test_composites_masked_jpeg_through_ghostscript_and_the_soft_mask
+    Dir.mktmpdir('su_masked_jpeg_') do |dir|
+      assets = extract_masked_jpeg(dir)
+      assert_equal 1, assets.length
+      asset = assets.first
+      assert_nil asset.placement_error
+      assert BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor.placeable_sketchup_image?(asset)
+      assert_equal '.png', File.extname(asset.file_path)
+      rgba = decoded_rgba_bytes(asset, dir).each_slice(4).to_a
+      assert_equal MASK_VALUES, rgba.map(&:last), 'alpha is exactly the decoded soft mask'
+      rgba.each_with_index do |pixel, index|
+        next if MASK_VALUES[index].zero?
+        pixel[0, 3].zip(MASKED_JPEG_RGB[index]).each do |got, want|
+          assert_in_delta want, got, 3, "pixel #{index} colour follows the JPEG decode"
+        end
+      end
+      metadata = JSON.parse(File.binread(asset.metadata_path))
+      assert_nil metadata['placement_error']
+      assert_equal 6, metadata['soft_mask_object']
+    end
+  end
+
+  def test_soft_mask_matte_is_removed_from_partly_transparent_pixels
+    Dir.mktmpdir('su_masked_jpeg_matte_') do |dir|
+      plain = decoded_rgba_bytes(extract_masked_jpeg(dir).first, dir).each_slice(4).to_a
+      Dir.mktmpdir('su_masked_jpeg_matte_b_') do |dir2|
+        matted = decoded_rgba_bytes(extract_masked_jpeg(dir2, ' /Matte [1 1 1]').first, dir2).each_slice(4).to_a
+        # Opaque pixels are unchanged; the half-transparent green pixel is
+        # un-blended from white: c = 255 + (c' - 255) * 255 / 128.
+        assert_equal plain[0], matted[0]
+        assert_equal [128,128], [plain[1][3], matted[1][3]]
+        expected = plain[1][0, 3].map { |value| [[(255 + (value - 255) * 255.0 / 128).round, 0].max, 255].min }
+        assert_equal expected, matted[1][0, 3]
+      end
+    end
+  end
+
+  def test_masked_jpeg_that_ghostscript_cannot_decode_stays_unplaceable_with_the_reason
+    gs = available_ghostscript
+    skip 'Ghostscript is not available on this machine' unless gs
+    pdf = FakeImagePDF.new(
+      'q 2 0 0 1 0 0 cm /Im1 Do Q',
+      { '/XObject' => { '/Im1' => '3 0 R' } },
+      {
+        '3 0 R' => { '/Subtype' => '/Image', '/Width' => '2', '/Height' => '1',
+                     '/BitsPerComponent' => '8', '/ColorSpace' => '/DeviceRGB',
+                     '/Filter' => '/DCTDecode', '/SMask' => '4 0 R' },
+        '4 0 R' => { '/Subtype' => '/Image', '/Width' => '2', '/Height' => '1',
+                     '/BitsPerComponent' => '8', '/ColorSpace' => '/DeviceGray' }
+      },
+      4 => [255, 255].pack('C*')
+    )
+    Dir.mktmpdir('su_masked_jpeg_broken_') do |dir|
+      extractor = BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor.new(pdf, dir)
+      extractor.ghostscript_executable = gs
+      asset = extractor.extract_page(1).first
+      refute_placeable_with_error(asset, 'could not be composited')
+      assert_equal asset.placement_error, JSON.parse(File.binread(asset.metadata_path))['placement_error']
+    end
+  end
+
+  def test_masked_jpeg_in_an_unsupported_colour_space_is_refused_before_any_helper_runs
+    pdf = FakeImagePDF.new(
+      'q 2 0 0 1 0 0 cm /Im1 Do Q',
+      { '/XObject' => { '/Im1' => '3 0 R' } },
+      {
+        '3 0 R' => { '/Subtype' => '/Image', '/Width' => '2', '/Height' => '1',
+                     '/BitsPerComponent' => '8', '/ColorSpace' => ['/Separation', '/Spot', '/DeviceCMYK', '5 0 R'],
+                     '/Filter' => '/DCTDecode', '/SMask' => '4 0 R' },
+        '4 0 R' => { '/Subtype' => '/Image', '/Width' => '2', '/Height' => '1',
+                     '/BitsPerComponent' => '8', '/ColorSpace' => '/DeviceGray' }
+      },
+      4 => [255, 255].pack('C*')
+    )
+    Dir.mktmpdir('su_masked_jpeg_space_') do |dir|
+      extractor = BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor.new(pdf, dir)
+      # A file that is not a program: it must never be launched.
+      extractor.ghostscript_executable = __FILE__
+      asset = extractor.extract_page(1).first
+      refute_placeable_with_error(asset, 'not supported for soft-mask compositing')
+    end
+  end
+
 
   private
 

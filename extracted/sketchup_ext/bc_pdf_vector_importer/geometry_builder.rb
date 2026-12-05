@@ -126,6 +126,8 @@ module BlueCollarSystems
         @geometry_staging = disabled_geometry_staging
         @deferred_small_face_batches = {}
         @fill_delivery_failures = []
+        @zero_area_source_fills = 0
+        @source_fill_pdf_points = nil
         @fill_construction_targets = {}
         @stroke_clipping = { :clipped_subpaths => 0, :unresolved_subpaths => 0, :unresolved_reasons => {} }
         @stroke_footprints = { :requested_mode => @lineweight_mode,
@@ -367,7 +369,7 @@ module BlueCollarSystems
                 style_stroke_edge(edge, stroke_style)
                 @edge_count += 1
               end
-              draw_source_fill(staged_geometry_target(fill_dest, path_idx), fill_points, path, path_idx, subpath_index, path_layer, path.fill_color, true) if should_fill && subpath_filled?(subpath)
+              draw_source_fill(staged_geometry_target(fill_dest, path_idx), fill_points, path, path_idx, subpath_index, path_layer, path.fill_color, true, source_line_points(subpath, points_list)) if should_fill && subpath_filled?(subpath)
               next
             end
 
@@ -385,7 +387,7 @@ module BlueCollarSystems
             else
               draw_edges(draw_dest, su_points, path_layer, dash_layer, dash_spec, subpath.closed, stroke_style) if should_stroke
               if should_fill && subpath_filled?(subpath)
-                draw_source_fill(staged_geometry_target(fill_dest, path_idx), fill_points, path, path_idx, subpath_index, path_layer, path.fill_color, true)
+                draw_source_fill(staged_geometry_target(fill_dest, path_idx), fill_points, path, path_idx, subpath_index, path_layer, path.fill_color, true, source_line_points(subpath, points_list))
               end
             end
           end
@@ -500,6 +502,7 @@ module BlueCollarSystems
           text_attempts: Array(@text_attempts),
           source_provenance_objects: Array(@provenance_bucket),
           fill_delivery_failures: Array(@fill_delivery_failures),
+          zero_area_source_fills_skipped: @zero_area_source_fills.to_i,
           geometry_staging: geometry_staging_metrics.merge(:stroke_clipping => @stroke_clipping,
             :lineweight_organization=>@lineweight_organization,
             :stroke_footprints => @stroke_footprints.merge(
@@ -1639,8 +1642,65 @@ module BlueCollarSystems
         false
       end
 
+      # Straight-line source contours only: a curve's flattened samples are
+      # computed values, not numbers the PDF wrote.
+      def source_line_points(subpath, points_list)
+        segments = Array(subpath.respond_to?(:segments) ? subpath.segments : nil)
+        return nil if segments.empty?
+        return nil unless segments.all? { |segment| [:move, :line].include?(segment.type) }
+        points_list
+      rescue StandardError
+        nil
+      end
+
+      # A plain decimal of at most ten integer and six fraction digits, which
+      # is how PDF writers print coordinates (for example 2400.12).
+      SOURCE_DECIMAL_TEXT = /\A-?\d{1,10}(?:\.\d{1,6})?\z/
+
+      # The exact decimal the PDF wrote for this coordinate, or nil. Ruby
+      # prints a Float as its shortest round-trip decimal, so a coordinate
+      # parsed from "2400.12" prints as "2400.12" again; anything longer is a
+      # computed value and gives no proof.
+      def source_decimal(value)
+        number = value.to_f
+        return nil unless number.finite?
+        text = number.to_s
+        return nil unless text =~ SOURCE_DECIMAL_TEXT
+        Rational(text)
+      rescue StandardError
+        nil
+      end
+
+      # True only when every vertex of a straight-line source fill contour, in
+      # the decimals the PDF wrote, lies on one line (or all vertices are the
+      # same point). Such a contour paints no area under either fill rule.
+      # The test is exact rational arithmetic on the source decimals, so
+      # rounding in the later conversion to SketchUp inches cannot hide a
+      # zero-area contour, and a narrow positive-area fill is never certified
+      # empty. Collinearity survives any affine page transform.
+      def proven_zero_area_source_contour?(pdf_points)
+        values = Array(pdf_points)
+        return false if values.length < 3
+        exact = values.map do |pt|
+          self.class.sheet_xy(pt).map { |number| source_decimal(number) }
+        end
+        return false if exact.flatten.any?(&:nil?)
+        origin = exact.first
+        other = exact.find { |point| point != origin }
+        return true unless other
+        dx = other[0] - origin[0]
+        dy = other[1] - origin[1]
+        exact.all? do |point|
+          dx * (point[1] - origin[1]) == dy * (point[0] - origin[0])
+        end
+      rescue StandardError
+        false
+      end
+
       def draw_source_fill(entities, points, path, path_index, subpath_index,
-                           layer, fill_rgb, hide_edges)
+                           layer, fill_rgb, hide_edges, source_points = nil)
+        prior_source_points = @source_fill_pdf_points
+        @source_fill_pdf_points = source_points
         prior = @source_fill_context
         @source_fill_context = {
           :source_kind => 'original_pdf_fill', :page => @page_number,
@@ -1662,6 +1722,7 @@ module BlueCollarSystems
         draw_face(bounded_source_fill_target(entities), points, layer, fill_rgb, hide_edges)
       ensure
         @source_fill_context = prior
+        @source_fill_pdf_points = prior_source_points
       end
 
       def draw_source_compound_fill(entities, loops, path, path_index, rule,
@@ -1963,6 +2024,15 @@ module BlueCollarSystems
       end
 
       def draw_face(entities, points, layer, fill_rgb = nil, hide_edges = false)
+        # A source fill whose PDF vertices are exactly collinear paints
+        # nothing; SketchUp cannot build a face from it, and on SketchUp 2017
+        # the rejected attempt used to stop the whole run. Count it, draw
+        # nothing, and report no lost ink.
+        if @source_fill_pdf_points &&
+           proven_zero_area_source_contour?(@source_fill_pdf_points)
+          @zero_area_source_fills += 1
+          return false
+        end
         clean = build_face_loop(points)
         unless clean
           record_fill_failure(points, 'source_fill_not_buildable') unless
@@ -2087,13 +2157,15 @@ module BlueCollarSystems
         before_instance = nil
         instance_owner = nil
         instance_entities = entities
-        failures_before = @fill_delivery_failures.length
+        # Contours that already have a failure row (each one is listed once).
+        failed_loops = {}
         phase = 'scaled_fill_definition_failed'
         begin
           factor = SMALL_FACE_CONSTRUCTION_SCALE
           definition = @model.definitions.add(
             "PDF Micro Fill Batch #{small_face_batch_digest(batch)[0, 12]}"
           )
+          built = 0
           loops.each_with_index do |points, loop_index|
             prior = @source_fill_context
             large = points.map do |point|
@@ -2103,22 +2175,35 @@ module BlueCollarSystems
                 (point[2] - origin_values[2]) * factor
               )
             end
+            before_ids = definition.entities.to_a.map(&:object_id)
             begin
               face = definition.entities.add_face(large)
               raise 'scaled sub-tolerance construction returned no face' unless face
               style_face(face, batch[:layer], batch[:fill_rgb])
               hide_fill_edges(face) if batch[:hide_edges]
+              built += 1
+            rescue ImportRunControl::RollbackFailure
+              raise
             rescue StandardError => error
+              # One rejected contour is one undelivered fill, listed with its
+              # source; the other contours in the batch and the page stay
+              # (owner ruling 2026-10-05: one failing item never costs the page).
               @source_fill_context = Array(batch[:source_contexts])[loop_index]
               source_points = points.map { |point| Geom::Point3d.new(*point) }
               record = record_fill_failure(source_points, 'scaled_fill_construction_failed', error.message)
-              raise FillDeliveryFailure.new(
-                "source fill batch failed (page #{record[:page]}, path #{record[:path_index]}, subpath #{record[:subpath_index]}, paint #{record[:source_paint_order].inspect}): #{error.message}",
-                @fill_delivery_failures
-              )
+              failed_loops[loop_index] = true
+              @face_count -= 1 if @face_count > 0
+              remove_failed_batch_contour!(definition.entities, before_ids, record)
             ensure
               @source_fill_context = prior
             end
+          end
+          if built == 0
+            # Nothing in this batch was buildable: there is no instance to place.
+            phase = 'scaled_fill_definition_cleanup_failed'
+            discard_fill_definition!(definition)
+            definition = nil
+            return false
           end
           inverse_factor = 1.0 / factor
           transformation =
@@ -2141,16 +2226,17 @@ module BlueCollarSystems
           # A failed definition/instance affects every queued source contour.
           # Do not report the deferred request as delivered just because its
           # earlier queue operation returned true.
-          if @fill_delivery_failures.length == failures_before
-            loops.each_with_index do |points, loop_index|
-              prior = @source_fill_context
-              begin
-                @source_fill_context = Array(batch[:source_contexts])[loop_index]
-                record_fill_failure(points.map { |point| Geom::Point3d.new(*point) },
-                                    phase, error.message)
-              ensure
-                @source_fill_context = prior
-              end
+          loops.each_with_index do |points, loop_index|
+            next if failed_loops[loop_index]
+            prior = @source_fill_context
+            begin
+              @source_fill_context = Array(batch[:source_contexts])[loop_index]
+              record_fill_failure(points.map { |point| Geom::Point3d.new(*point) },
+                                  phase, error.message)
+              failed_loops[loop_index] = true
+              @face_count -= 1 if @face_count > 0
+            ensure
+              @source_fill_context = prior
             end
           end
           begin
@@ -2159,11 +2245,7 @@ module BlueCollarSystems
               instance_owner.erase! if instance_owner.valid?
               raise 'failed fill instance owner remains valid' if instance_owner.valid?
             end
-            if definition
-              raise 'host cannot remove the failed fill definition' unless @model.definitions.respond_to?(:remove)
-              @model.definitions.remove(definition)
-              raise 'failed fill definition remains valid' unless definition.respond_to?(:valid?) && definition.valid? == false
-            end
+            discard_fill_definition!(definition) if definition
           rescue StandardError => cleanup_error
             raise FillRollbackFailure.new(
               "fill batch cleanup uncertain after #{error.message}: #{cleanup_error.message}",
@@ -2174,6 +2256,53 @@ module BlueCollarSystems
                    error.is_a?(FillDeliveryFailure)
           raise FillDeliveryFailure.new(error.message, @fill_delivery_failures)
         end
+      end
+
+      # Remove what one rejected add_face left in the batch definition and
+      # prove every earlier contour in the batch is untouched.
+      def remove_failed_batch_contour!(entities, before_ids, record)
+        known = {}
+        before_ids.each { |id| known[id] = true }
+        added = entities.to_a.reject { |entity| known.key?(entity.object_id) }
+        entities.erase_entities(added) unless added.empty?
+        unless entities.to_a.map(&:object_id).sort == before_ids.sort
+          raise ImportRunControl::RollbackFailure,
+                'failed micro fill cleanup changed earlier batch contours or retained partial geometry'
+        end
+        record[:partial_artifact_count_removed] = added.length
+        record[:partial_cleanup_verified] = true
+        true
+      rescue ImportRunControl::RollbackFailure
+        raise
+      rescue StandardError => error
+        raise ImportRunControl::RollbackFailure,
+              "failed micro fill partial cleanup uncertain: #{error.message}"
+      end
+
+      # DefinitionList#remove exists from SketchUp 2018; calling it on 2017
+      # used to turn one rejected micro fill into a run-stopping rollback
+      # failure. On 2017 an emptied definition with no instances draws
+      # nothing (at most an empty, unused component that Purge Unused
+      # removes), so that is a verified cleanup there. Anything else is
+      # still uncertain.
+      def discard_fill_definition!(definition)
+        definitions = @model.definitions
+        if definitions.respond_to?(:remove)
+          definitions.remove(definition)
+          raise 'failed fill definition remains valid' unless definition.respond_to?(:valid?) && definition.valid? == false
+          return true
+        end
+        entities = definition.entities
+        entities.clear! if entities.length > 0 && entities.respond_to?(:clear!)
+        instance_count = if definition.respond_to?(:count_instances)
+                           definition.count_instances
+                         elsif definition.respond_to?(:instances)
+                           Array(definition.instances).length
+                         end
+        unless entities.length == 0 && instance_count == 0
+          raise 'host cannot remove the failed fill definition'
+        end
+        true
       end
 
       def small_face_batch_key(entities, layer, fill_rgb)
