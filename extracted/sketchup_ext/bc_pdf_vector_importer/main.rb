@@ -7118,6 +7118,15 @@ module BlueCollarSystems
             :final_page_crops => composition[:final_page_crops])
         end
 
+        if builder.page_group
+          embedded_image_records.each do |record|
+            asset = record[:asset]
+            next unless asset.respond_to?(:opaque_display) && asset.respond_to?(:appearance_warning)
+            next unless asset.opaque_display || asset.appearance_warning
+            apply_opaque_image_display!(builder.page_group.entities, record[:image_entity], asset, stats)
+          end
+        end
+
         apply_original_annotation_microstrokes!(builder,model,stats,opts,
           source_input_path,path,parser,page_num,page_y_offset,layer_mgr.base_layer)
 
@@ -7745,6 +7754,83 @@ module BlueCollarSystems
       { :qualified_plans => plans, :unqualified => unqualified,
         :source_svg_sha256 => inventory.svg_sha256,
         :svg_page_box => page_box.dup, :svg_viewbox => viewbox.dup }
+    end
+
+    # Native faces and solid text that the PDF painted under a picture can
+    # still draw over a flat SketchUp Image. For a masked picture the
+    # extractor kept a copy holding only the pixels the original page shows
+    # from it (EmbeddedImageExtractor#build_opaque_displays!). Place that copy
+    # just above the overlapping native geometry with the picture's own
+    # affine placement, after re-checking its pixels, size and placement.
+    # One failure never costs the page: the copy is erased and the picture is
+    # listed in embedded_appearance_warnings. Only a copy that cannot be
+    # erased stops the page. Design: Codex (a61e131), adapted.
+    def self.apply_opaque_image_display!(entities, image, asset, stats)
+      display = nil
+      box = image.bounds
+      tops = entities.to_a.select do |entity|
+        next false if entity.equal?(image)
+        other = entity.bounds
+        other.valid? && other.min.x < box.max.x && other.max.x > box.min.x &&
+          other.min.y < box.max.y && other.max.y > box.min.y
+      end.map { |entity| entity.bounds.max.z.to_f }
+      return if tops.empty?
+      depth = tops.max + DecorativeDisplay::IMAGE_GAP - box.min.z.to_f
+      return unless depth > 0.0
+
+      proof = asset.opaque_display
+      unless proof
+        # Nothing was verified to draw on top, and native geometry overlaps
+        # the picture: say so instead of leaving it silently covered.
+        record_embedded_appearance_warning!(stats, asset, image, asset.appearance_warning.to_s)
+        return
+      end
+      path = proof.fetch(:path)
+      raise 'source image display pixels changed' unless Digest::SHA256.file(path).hexdigest == proof.fetch(:sha256)
+      if proof[:source_image_sha256] &&
+         image.get_attribute('BC_PDF_Importer', 'embedded_source_artifact_sha256', nil) != proof[:source_image_sha256]
+        raise 'display pixels belong to a different placed picture'
+      end
+
+      display = entities.add_image(path, Geom::Point3d.new(0, 0, 0), 1.0, 1.0)
+      raise 'native display image creation failed' unless display
+      expected = Geom::Transformation.translation([0, 0, depth]) * image.transformation
+      display.transformation = expected
+      display.layer = image.layer
+      unless EmbeddedImagePlacement.same_matrix?(display.transformation.to_a, expected.to_a) &&
+          display.pixelwidth == asset.width && display.pixelheight == asset.height &&
+          Digest::SHA256.file(path).hexdigest == proof[:sha256]
+        raise 'native display image lost its source pixels or affine placement'
+      end
+      parent_id = RepresentationFidelity.stable_entity_id(image)
+      display.set_attribute('BC_PDF_Importer', 'opaque_display_for_image', parent_id)
+      display.set_attribute('BC_PDF_Importer', 'opaque_display_sha256', proof[:sha256])
+      stats[:opaque_image_displays] ||= []
+      stats[:opaque_image_displays] << { :page => asset.page_number, :source_image => parent_id,
+        :display_image => RepresentationFidelity.stable_entity_id(display), :depth => depth,
+        :sha256 => proof[:sha256], :verified_opaque_pixels => proof[:verified_opaque_pixels] }
+    rescue StandardError => error
+      if display && display.valid?
+        begin
+          display.erase!
+        rescue StandardError
+          nil
+        end
+        raise ImportRunControl::RollbackFailure, 'source display image cleanup failed' if display.valid?
+      end
+      record_embedded_appearance_warning!(stats, asset, image,
+        "Could not display the source-verified opaque pixels: #{error.message}")
+    end
+
+    def self.record_embedded_appearance_warning!(stats, asset, image, reason)
+      image_id = begin
+        RepresentationFidelity.stable_entity_id(image)
+      rescue StandardError
+        nil
+      end
+      stats[:embedded_appearance_warnings] ||= []
+      stats[:embedded_appearance_warnings] << { :page => asset.page_number, :object_number => asset.obj_num,
+        :image_id => image_id, :reason => reason.empty? ? 'picture display was not verified' : reason }
     end
 
     def self.embedded_image_su_bbox(asset, media_box, scale, y_offset, page_rotation)

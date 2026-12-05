@@ -56,7 +56,8 @@ module BlueCollarSystems
         :fully_transparent,
         :placement_error,
         :original_clip_proof,
-        :inline_composite
+        :inline_composite,
+        :opaque_display, :appearance_warning
       )
 
       # Inline images (BI/ID/EI) captured during the walk when assets are
@@ -657,7 +658,7 @@ module BlueCollarSystems
 
         subtype = dict['/Subtype'].to_s
         if subtype == '/Image'
-          record_image(page_num, clean_name, obj_num, dict, current_ctm, output_dir, write_files, clip_state)
+          record_image(page_num, clean_name, obj_num, dict, current_ctm, output_dir, write_files, clip_state, ref)
         elsif subtype == '/Form'
           return unless obj_num
           key = "#{obj_num}:#{depth}"
@@ -699,7 +700,7 @@ module BlueCollarSystems
         Logger.warn('EmbeddedImages', "XObject #{raw_name} scan failed: #{e.message}")
       end
 
-      def record_image(page_num, name, obj_num, dict, ctm, output_dir, write_files, clip_state)
+      def record_image(page_num, name, obj_num, dict, ctm, output_dir, write_files, clip_state, ref = nil)
         return unless obj_num
 
         @sequence += 1
@@ -735,7 +736,7 @@ module BlueCollarSystems
         )
 
         if write_files && output_dir
-          write_asset_files(asset, data, output_dir, data_info[:extension], dict)
+          write_asset_files(asset, data, output_dir, data_info[:extension], dict, ref)
         end
 
         @assets << asset
@@ -743,7 +744,7 @@ module BlueCollarSystems
         Logger.warn('EmbeddedImages', "image #{name} extraction failed: #{e.message}")
       end
 
-      def write_asset_files(asset, data, output_dir, extension, dict = nil)
+      def write_asset_files(asset, data, output_dir, extension, dict = nil, ref = nil)
         FileUtils.mkdir_p(output_dir)
         base = "page_%03d_image_%03d_%s_obj_%s" % [
           asset.page_number.to_i,
@@ -767,7 +768,7 @@ module BlueCollarSystems
             @masked_encoded_pending << {
               :asset => asset, :data => data, :extension => extension,
               :image_dict => plan[:dict], :space => plan[:space],
-              :output_dir => output_dir, :base => base
+              :output_dir => output_dir, :base => base, :image_ref => ref
             }
           elsif plan
             mark_unplaceable(asset, "#{reason}: #{plan[:error]}")
@@ -970,19 +971,151 @@ module BlueCollarSystems
         rescue StandardError => e
           failure = e.message
         end
+        finished = []
         pending.each_with_index do |entry, index|
           asset = entry[:asset]
           begin
             raise ArgumentError, failure if failure
             finish_masked_encoded(entry, decoded[index])
+            finished << entry
           rescue StandardError => e
             mark_unplaceable(
               asset,
               "encoded #{entry[:extension]} image soft mask could not be composited: #{e.message}"
             )
           end
-          write_asset_metadata(asset) if asset.metadata_path
         end
+        decoded = nil
+        build_opaque_displays!(finished)
+        pending.each do |entry|
+          write_asset_metadata(entry[:asset]) if entry[:asset].metadata_path
+        end
+      end
+
+      # A SketchUp Image is a flat picture, so native faces and solid text
+      # that the PDF painted underneath a picture can still be drawn over
+      # it. For each masked picture, keep a copy of only the pixels the
+      # original page really shows from it: fully opaque in the picture and
+      # rendered identically on a page holding the picture alone and on the
+      # whole original page mapped onto the picture's own pixel grid (page
+      # clip applied; see PDFParser#write_image_display_check_copy). Partly
+      # transparent pixels and anything painted later stay transparent, so
+      # later text and lines stay visible. main.rb places the copy just above
+      # overlapping native geometry. Any failure only leaves the picture as it
+      # was, with the reason in appearance_warning; the page goes on.
+      # Design: Codex (a61e131, 82d5d23), adapted to this Ghostscript decode.
+      def build_opaque_displays!(finished)
+        entries = Array(finished).reject { |entry| entry[:asset].fully_transparent || !entry[:rgba] }
+        return if entries.empty?
+        exe = masked_decode_executable
+        raise ArgumentError, 'the bundled Ghostscript helper is unavailable' unless exe
+        unless @pdf.respond_to?(:write_image_display_check_copy)
+          raise ArgumentError, 'this PDF reader cannot write the page comparison'
+        end
+        checks = entries.map { |entry| display_check_for(entry) }
+        # SafeTemp, never a profile-derived temp path (see poppler_output_path_alphabet_test).
+        dir = SafeTemp.mktmpdir('bcs-image-display-')
+        begin
+          pdf_path = File.join(dir, 'display-check.pdf')
+          @pdf.write_image_display_check_copy(pdf_path, checks)
+          pixels = entries.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
+          # Unlike the picture decode, the original page may draw with
+          # repaired fonts and the like, so warnings are allowed; a real
+          # error stops the comparison rather than leave later paint out.
+          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dNOINTERPOLATE',
+                  '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'check_%04d.ppm'),
+                  '-f', pdf_path]
+          opts = { :timeout_s => [60.0 + pixels / 100_000.0, 300.0].min, :context => 'ImageDisplayCheck' }
+          if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
+            opts[:env] = ItemRasterPageRenderer.environment(exe)
+          end
+          run = CommandRunner.run(args, opts)
+          unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
+            output = [run[:stderr], run[:stdout]].map(&:to_s).join("\n")
+            detail = output.each_line.find { |line| line =~ /error/i }.to_s.strip[0, 200]
+            detail = 'timed out' if run[:timed_out]
+            message = "Ghostscript page comparison failed (exit #{run[:exitstatus].inspect})"
+            message += ": #{detail}" unless detail.empty?
+            raise ArgumentError, message
+          end
+          entries.each_with_index do |entry, index|
+            asset = entry[:asset]
+            begin
+              width = asset.width.to_i
+              height = asset.height.to_i
+              alone = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 1)), width, height)
+              page = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 2)), width, height)
+              write_opaque_display!(entry, alone, page)
+            rescue StandardError => e
+              asset.opaque_display = nil
+              asset.appearance_warning = "Could not compare the picture with the source page: #{e.message}"
+            end
+          end
+        ensure
+          FileUtils.rm_rf(dir)
+        end
+      rescue StandardError => e
+        Array(entries).each do |entry|
+          entry[:asset].opaque_display = nil
+          entry[:asset].appearance_warning ||= "Could not compare the picture with the source page: #{e.message}"
+        end
+      ensure
+        Array(finished).each { |entry| entry.delete(:rgba) }
+      end
+
+      # Page user space to the picture's pixel grid: the inverse of the
+      # picture's CTM, then its sample size, so the unit square lands on
+      # [0, width] x [0, height] and one sample is one 72 dpi pixel.
+      def display_check_for(entry)
+        asset = entry[:asset]
+        a, b, c, d, e, f = asset.ctm.map(&:to_f)
+        det = a * d - b * c
+        raise ArgumentError, 'picture placement is singular' unless det.finite? && det != 0.0
+        inverse = [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det]
+        width = asset.width.to_i
+        height = asset.height.to_i
+        { :image_ref => entry[:image_ref] || "#{asset.obj_num.to_i} 0 R",
+          :width => width, :height => height, :page => asset.page_number.to_i,
+          :matrix => multiply_matrices(inverse, [width.to_f, 0.0, 0.0, height.to_f, 0.0, 0.0]) }
+      end
+
+      # Only pixels that are fully opaque in the delivered picture and equal
+      # in both renders are kept; every other pixel becomes transparent.
+      def write_opaque_display!(entry, alone, page)
+        asset = entry[:asset]
+        pixels = asset.width.to_i * asset.height.to_i
+        rgba = entry[:rgba]
+        raise ArgumentError, 'decoded picture length differs from its dimensions' unless rgba.bytesize == pixels * 4
+        output = rgba.dup
+        verified = 0
+        pixel = 0
+        while pixel < pixels
+          target = pixel * 4
+          source = pixel * 3
+          if output.getbyte(target + 3) == 255 &&
+             alone.getbyte(source) == page.getbyte(source) &&
+             alone.getbyte(source + 1) == page.getbyte(source + 1) &&
+             alone.getbyte(source + 2) == page.getbyte(source + 2)
+            verified += 1
+          else
+            output.setbyte(target + 3, 0)
+          end
+          pixel += 1
+        end
+        return if verified == 0
+        path = File.join(entry[:output_dir], entry[:base] + '_opaque_display.png')
+        temporary_path = File.join(entry[:output_dir], entry[:base] + '_opaque_display.converted')
+        begin
+          File.open(temporary_path, 'wb') { |f| f.write(output) }
+          PngCropper.raw_to_png!(temporary_path, asset.width, asset.height, 4, path)
+        ensure
+          delete_file(temporary_path)
+        end
+        asset.opaque_display = {
+          :path => path, :sha256 => Digest::SHA256.file(path).hexdigest,
+          :verified_opaque_pixels => verified,
+          :source_image_sha256 => Digest::SHA256.file(asset.file_path).hexdigest
+        }
       end
 
       def decode_masked_encoded(pending)
@@ -1109,6 +1242,8 @@ module BlueCollarSystems
         end
         asset.file_path = png_path
         asset.placement_error = nil
+        # Kept for build_opaque_displays!, which releases it.
+        entry[:rgba] = converted if channels == 4
         true
       end
 
@@ -1217,6 +1352,8 @@ module BlueCollarSystems
           fully_transparent: asset.fully_transparent,
           placement_error: asset.placement_error,
           original_clip_proof: asset.original_clip_proof,
+          opaque_display: asset.opaque_display,
+          appearance_warning: asset.appearance_warning,
           inline_composite: asset.inline_composite
         }
       end

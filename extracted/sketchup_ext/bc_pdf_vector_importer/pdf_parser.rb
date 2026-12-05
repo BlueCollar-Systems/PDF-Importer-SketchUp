@@ -251,7 +251,104 @@ module BlueCollarSystems
           updates << [match[1].to_i, match[2].to_i, dict]
         end
         return false if updates.empty?
-        root = @trailer['/Root']
+        write_incremental_update(destination, updates, next_object, @trailer['/Root'])
+      end
+
+      # Private Ghostscript input for the picture display check in
+      # EmbeddedImageExtractor#build_opaque_displays! (design: Codex). For
+      # each picture an incremental update appends two pages on the picture's
+      # own pixel grid (1 pt = 1 sample): the picture alone, then the whole
+      # original page mapped onto that grid and clipped by the page's
+      # MediaBox and CropBox, which a viewer always applies. Both pages paint
+      # the original image object with its own soft mask and colour space,
+      # so a pixel renders the same on both only where nothing else on the
+      # page changes it. The grid and the clip are set before the original
+      # content runs and outside any q, so an unbalanced Q in that content
+      # cannot remove them. Annotation appearances are painted after
+      # /Contents, in their own order, so those pages are refused. Original
+      # objects and streams stay byte-for-byte intact.
+      def write_image_display_check_copy(destination, checks)
+        raise 'display check copy cannot replace the source' if File.expand_path(destination) == File.expand_path(@filepath)
+        raise 'display check copy requires an unencrypted parsed source' unless @data && @trailer && !@trailer.key?('/Encrypt')
+        raise 'display check copy has no pictures' if Array(checks).empty?
+        first = [@trailer['/Size'].to_i, (@objects.keys.max || 0) + 1].max
+        tree = "#{first + 1} 0 R"
+        next_object = first + 2
+        updates = []
+        kids = []
+        add = lambda do |value|
+          number = next_object
+          next_object += 1
+          updates << [number, 0, value]
+          "#{number} 0 R"
+        end
+        stream = lambda { |text| "<< /Length #{text.bytesize} >>\nstream\n#{text}endstream" }
+        checks.each do |check|
+          image_ref = check.fetch(:image_ref).to_s
+          width = check.fetch(:width)
+          height = check.fetch(:height)
+          page_number = check.fetch(:page)
+          matrix = check.fetch(:matrix)
+          raise 'invalid image reference' unless image_ref =~ /\A\d+\s+\d+\s+R\z/
+          raise 'invalid image dimensions' unless [width, height].all? { |v| v.is_a?(Integer) && v > 0 }
+          raise 'invalid page-to-pixel matrix' unless matrix.is_a?(Array) && matrix.length == 6 &&
+            matrix.all? { |n| n.is_a?(Numeric) && n.to_f.finite? }
+          raise 'display check page is out of range' unless page_number.is_a?(Integer) && (1..@page_count).include?(page_number)
+          raise 'separate page annotations require their own display order' if page_has_annotation_appearances?(page_number)
+          page_dict = to_dict(resolve_object(@pages[page_number - 1]))
+          raise 'display check page dictionary is unavailable' unless page_dict
+          box = ['0', '0', width.to_s, height.to_s]
+          alone = add.call(stream.call("#{width} 0 0 #{height} 0 0 cm /BCImg Do\n"))
+          kids << add.call({ '/Type' => '/Page', '/Parent' => tree, '/MediaBox' => box,
+                             '/Resources' => { '/XObject' => { '/BCImg' => image_ref } }, '/Contents' => alone })
+          setup = display_check_numbers(matrix) + " cm\n"
+          ['/MediaBox', '/CropBox'].each do |key|
+            value = find_inherited(page_dict, key)
+            next unless value
+            bounds = parse_array_nums(resolve_object(value))
+            raise 'invalid source page clip' unless bounds.length == 4 && bounds.all? { |n| n.finite? }
+            x0, x1 = [bounds[0], bounds[2]].minmax
+            y0, y1 = [bounds[1], bounds[3]].minmax
+            raise 'invalid source page clip' unless x0 < x1 && y0 < y1
+            setup << display_check_numbers([x0, y0, x1 - x0, y1 - y0]) << " re W n\n"
+          end
+          page = { '/Type' => '/Page', '/Parent' => tree, '/MediaBox' => box,
+                   '/Contents' => [add.call(stream.call(setup))] + page_content_references(page_dict['/Contents']) }
+          resources = find_inherited(page_dict, '/Resources')
+          page['/Resources'] = resources if resources
+          page['/Group'] = page_dict['/Group'] if page_dict['/Group']
+          kids << add.call(page)
+        end
+        updates << [first, 0, { '/Type' => '/Catalog', '/Pages' => tree }]
+        updates << [first + 1, 0, { '/Type' => '/Pages', '/Count' => kids.length.to_s, '/Kids' => kids }]
+        write_incremental_update(destination, updates, next_object, "#{first} 0 R")
+      end
+
+      def display_check_numbers(values)
+        values.map { |n| format('%.10f', n.to_f) }.join(' ')
+      end
+
+      # The page's own content stream references, in order. Ghostscript
+      # decodes them itself, so a stream this reader cannot decode is never
+      # silently left out of the comparison page.
+      def page_content_references(contents)
+        return [] if contents.nil? || contents == 'null'
+        value = contents
+        if value.is_a?(String) && value =~ /\A\d+\s+\d+\s+R\z/
+          resolved = resolve_object(value)
+          value = resolved if resolved.is_a?(Array) || (resolved.is_a?(String) && resolved.strip.start_with?('['))
+        end
+        value = parse_array_string(value) if value.is_a?(String) && value.strip.start_with?('[')
+        refs = value.is_a?(Array) ? value : [value]
+        unless refs.all? { |ref| ref.is_a?(String) && ref =~ /\A\d+\s+\d+\s+R\z/ }
+          raise 'page content stream reference is invalid'
+        end
+        refs
+      end
+
+      # Appends one incremental update section to a private copy of the
+      # parsed source. Original objects and streams stay byte-for-byte intact.
+      def write_incremental_update(destination, updates, next_object, root)
         previous = @xref_offsets.first
         raise 'annotation copy root or cross-reference is invalid' unless
           root.is_a?(String) && root =~ /\A\d+\s+\d+\s+R\z/ &&

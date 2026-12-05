@@ -1546,6 +1546,28 @@ class QAReportTest
     assert_includes report[:extra][:human_summary], '1 picture on page 1'
   end
 
+  def test_picture_display_copy_rows_are_reported_and_an_undisplayed_copy_is_a_warning
+    q = BlueCollarSystems::PDFVectorImporter::QAReport
+    stats = image_display_warning_stats([])
+    stats[:opaque_image_displays] = [{ :page => 3, :source_image => 'persistent_id:41',
+      :display_image => 'persistent_id:90', :depth => 0.51, :sha256 => 'e' * 64, :verified_opaque_pixels => 47 }]
+    clean = q.build_from_stats('fictional-picture.pdf', {}, stats)
+    assert_equal 0, clean[:result][:warnings]
+    assert_equal 47, clean[:extra][:opaque_image_displays].first['verified_opaque_pixels']
+    assert_empty clean[:extra][:embedded_appearance_warnings]
+    refute_includes clean[:extra][:human_summary], 'Picture clipping or overlap'
+    row = { :page => 3, :object_number => 9, :image_id => 'persistent_id:41',
+            :reason => 'Could not display the source-verified opaque pixels: fictional reason' }
+    stats[:embedded_appearance_warnings] = [row, row.dup]
+    report = q.build_from_stats('fictional-picture.pdf', {}, stats)
+    assert_equal 1, report[:result][:warnings]
+    assert_equal 2, report[:extra][:embedded_appearance_warnings].length
+    assert_equal 'review', report[:extra][:diagnostics][:quality_level]
+    assert report[:extra][:diagnostics][:recommended_actions].any? { |text| text.include?('extra.embedded_appearance_warnings') }
+    assert_includes report[:extra][:human_summary], 'Picture clipping or overlap remains unverified for 1 picture on page 3'
+    refute_includes report[:extra][:human_summary], 'fictional reason'
+  end
+
   def test_embedded_image_display_warning_accepts_string_keys_and_counts_distinct_images_and_reasons
     q = BlueCollarSystems::PDFVectorImporter::QAReport
     rows = image_display_warning_rows
