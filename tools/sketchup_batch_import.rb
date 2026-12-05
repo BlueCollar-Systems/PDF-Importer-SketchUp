@@ -393,6 +393,7 @@ module SketchupBatchImport
         'text_entities' => stats[:text].to_i,
         'text_renderers' => Array(stats[:text_renderers]),
         'text_source_span_ids' => Array(stats[:text_source_span_ids]),
+        'zero_ink_text_deliveries' => Array(stats[:zero_ink_text_deliveries]),
         'text_attempts' => Array(stats[:text_attempts]),
         'raster_fallback_used' => stats[:raster_fallback_used] == true,
         'source_provenance' => provenance,

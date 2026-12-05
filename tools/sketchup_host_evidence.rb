@@ -991,14 +991,24 @@ module SketchupHostEvidence
   private_class_method :direct_child_persistent_ids
 
   def self.host_heal_geometry_equivalent?(source_row, healed_row)
-    # Bounds and entity/type counts cannot prove preservation of a glyph's
-    # contours. Keep the coordinate-bearing physical digest across the first
-    # save/load too; no measured native normalization currently justifies an
-    # exception. The final reopen must compare against this same geometry.
-    evidence_payload_equal?(
-      hash_value(source_row, :geometry_evidence),
-      hash_value(healed_row, :geometry_evidence)
-    )
+    raw = hash_value(source_row, :geometry_evidence)
+    healed = hash_value(healed_row, :geometry_evidence)
+    return true if evidence_payload_equal?(raw, healed)
+    return false unless raw.is_a?(Hash) && healed.is_a?(Hash) &&
+      hash_value(raw, :schema) == 'bcs.host_physical_partition/1.0' &&
+      hash_value(raw, :boundary_sha256).to_s =~ /\A[0-9a-f]{64}\z/
+    # SketchUp 2017 can repair a stale Face#bounds during the first load.
+    # The source predicts the entire healed digest using its own loop vertices.
+    # Keep the raw digests, the independent ordered boundary, and all topology.
+    raw_sha = hash_value(raw, :sha256)
+    predicted = hash_value(raw, :vertex_derived_face_bounds_sha256)
+    return false unless raw_sha.is_a?(String) && raw_sha =~ /\A[0-9a-f]{64}\z/ &&
+      predicted != raw_sha && predicted.is_a?(String) && predicted =~ /\A[0-9a-f]{64}\z/ &&
+      predicted == hash_value(healed, :sha256) && !hash_key?(healed, :vertex_derived_face_bounds_sha256)
+    adjusted = raw.reject { |key, _| key.to_s == 'vertex_derived_face_bounds_sha256' }
+    sha_key = adjusted.key?(:sha256) ? :sha256 : 'sha256'
+    adjusted[sha_key] = predicted
+    evidence_payload_equal?(adjusted, healed)
   end
   private_class_method :host_heal_geometry_equivalent?
 
@@ -1042,6 +1052,7 @@ module SketchupHostEvidence
       verify_requested_mode_records!(stats, expected_requested)
     end
 
+    zero_ink = verify_zero_ink_sources!(stats, claim_rows, normalize_mode(requested_mode))
     ID_BEARING_COLLECTIONS.each do |collection_name|
       records = hash_value(stats, collection_name)
       next if records.nil? && !strict
@@ -1050,6 +1061,16 @@ module SketchupHostEvidence
         raise EvidenceError, "#{collection_name} must be an Array"
       end
       records.each_with_index do |record, index|
+        unless zero_ink.empty?
+          next if collection_name == :source_provenance_objects &&
+            hash_value(record, :source_kind) == 'zero_ink_text_span' &&
+            zero_ink.key?(hash_value(record, :span_id))
+          if [:span_id, :source_span_id, :span_ids, :source_span_ids].any? { |field|
+               Array(hash_value(record, field)).any? { |id| zero_ink.key?(id) }
+             }
+            raise EvidenceError, "#{collection_name}[#{index}] claims physical delivery for a zero-ink source"
+          end
+        end
         verify_delivery_record!(
           collection_name, index, record, namespaces, claim_rows, strict
         )
@@ -1060,10 +1081,10 @@ module SketchupHostEvidence
       verify_attempt_claim_ownership!(
         hash_value(stats, :text_attempts), claim_rows
       )
-      verify_source_sets!(stats, requested_mode, selected_pages)
+      verify_source_sets!(stats, requested_mode, selected_pages, zero_ink.keys)
       verify_fallback_contracts!(stats, requested_mode, selected_pages)
       verify_raster_deliveries!(
-        stats, manifest, requested_mode, selected_pages
+        stats, manifest, requested_mode, selected_pages, zero_ink.keys
       )
       verify_item_raster_display!(stats, manifest, require_item_raster_display)
       verify_decorative_display!(stats, manifest)
@@ -1566,6 +1587,11 @@ module SketchupHostEvidence
     physical_tree = fidelity.physical_entity_tree(
       entity, child_trees, shared_payloads
     )
+    if compact
+      physical_tree[:vertex_derived_face_bounds_payload] = vertex_derived_face_bounds_payload(
+        physical_tree[:geometry_payload], child_trees, context[:canonical_json_cache]
+      )
+    end
     context[:boundary_leaf_digests] ||= {}
     physical_tree[:boundary_sha256] = host_boundary_sha256(
       entity, child_trees, context[:boundary_leaf_digests]
@@ -1581,7 +1607,8 @@ module SketchupHostEvidence
     inline_composite = image_typename?(typename) &&
       context[:inline_composite_ids].is_a?(Hash) &&
       context[:inline_composite_ids][host_positive_id(entity, :persistent_id, 'persistent_id')] == true
-    include_row = !compact || top_level || image_typename?(typename) || inline_composite || decorative_image || decorative_wrapper || annotation_capsule || annotation_image || source_claim_root?(representation) ||
+    zero_ink_sources = snapshot_zero_ink_sources!(entity, typename)
+    include_row = !compact || top_level || zero_ink_sources || image_typename?(typename) || inline_composite || decorative_image || decorative_wrapper || annotation_capsule || annotation_image || source_claim_root?(representation) ||
       !child_rows.empty?
     return [nil, physical_tree] unless include_row
 
@@ -1609,6 +1636,10 @@ module SketchupHostEvidence
       'children' => child_rows
     }
     row['decorative_source_image'] = true if decorative_image
+    if zero_ink_sources
+      row['content_evidence'] ||= {}
+      row['content_evidence']['zero_ink_sources'] = zero_ink_sources
+    end
     row['inline_composite_image'] = true if inline_composite
     if child_rows.any? { |child| child['original_annotation_capsule'] == true }
       row['annotation_highest_other_z'] = BlueCollarSystems::PDFVectorImporter::AnnotationMicrostrokeDisplay.highest_other_z(entity.entities)
@@ -1686,6 +1717,25 @@ module SketchupHostEvidence
   end
   private_class_method :shared_definition_cache_key
 
+  def self.vertex_derived_face_bounds_payload(payload, children, cache)
+    fidelity = BlueCollarSystems::PDFVectorImporter::RepresentationFidelity
+    if payload[:type] == 'Face'
+      points = Array(payload[:loops]).flatten(1)
+      return nil if points.empty? || !payload[:bounds].is_a?(Hash)
+      axes = points.transpose
+      return nil unless axes.length == 3
+      extrema = { :min => axes.map(&:min), :max => axes.map(&:max) }
+      return nil if [:min, :max].all? do |side|
+        extrema[side] == Array(payload[:bounds][side]).map { |n| fidelity.canonical_number(n) }
+      end
+      return payload.merge(:bounds => extrema)
+    end
+    return nil unless children.any? { |child| child[:vertex_derived_face_bounds_payload] }
+    updated = children.map { |child| child[:vertex_derived_face_bounds_payload] || child[:geometry_payload] }
+    payload.merge(:children => fidelity.sort_canonical_payloads(updated, cache, false))
+  end
+  private_class_method :vertex_derived_face_bounds_payload
+
   def self.physical_tree_evidence(tree, compact = false,
                                   canonical_json_cache = nil)
     fidelity = BlueCollarSystems::PDFVectorImporter::RepresentationFidelity
@@ -1716,6 +1766,11 @@ module SketchupHostEvidence
     else
       geometry['payload'] = evidence[:geometry_payload]
       style['payload'] = evidence[:style_payload]
+    end
+    if compact && tree[:vertex_derived_face_bounds_payload]
+      geometry['vertex_derived_face_bounds_sha256'] = fidelity.sorted_payload_and_sha256(
+        [tree[:vertex_derived_face_bounds_payload]], canonical_json_cache
+      ).last
     end
     { 'geometry_evidence' => geometry, 'style_evidence' => style }
   rescue StandardError => error
@@ -2447,6 +2502,98 @@ module SketchupHostEvidence
     end
   end
   private_class_method :verify_ready_gate!
+
+  # The page owns the semantic proof for a source glyph with no painted ink.
+  # Keep the verified delivery digests in content_evidence so heal and reopen
+  # compare them along with the rest of the persisted page content.
+  def self.zero_ink_verifier!
+    require File.join(IMPORTER_SOURCE_ROOT, 'bc_pdf_vector_importer', 'source_zero_ink')
+    BlueCollarSystems::PDFVectorImporter::SourceZeroInk
+  rescue LoadError => error
+    raise EvidenceError, "zero-ink source verifier unavailable: #{error.message}"
+  end
+  private_class_method :zero_ink_verifier!
+
+  def self.snapshot_zero_ink_sources!(entity, typename)
+    return nil unless typename == 'Group' && entity.respond_to?(:get_attribute)
+    return nil if entity.get_attribute('BC_PDF_ZERO_INK', 'ledger_sha256').nil? &&
+      entity.get_attribute('BC_PDF_ZERO_INK', 'ledger_json').nil?
+    zero = zero_ink_verifier!
+    sources = {}
+    zero.verify_page!(entity).each do |entry|
+      sources[entry['source_span_id']] = entry.fetch('delivery_sha256')
+    end
+    sources
+  rescue StandardError => error
+    raise EvidenceError, "zero-ink page ledger invalid: #{error.message}"
+  end
+  private_class_method :snapshot_zero_ink_sources!
+
+  def self.verify_zero_ink_sources!(stats, claim_rows, requested_mode)
+    saved = {}
+    claim_rows.each do |key, row|
+      next unless key.start_with?('persistent_id:')
+      sources = hash_value(hash_value(row, :content_evidence), :zero_ink_sources)
+      next if sources.nil?
+      unless hash_value(row, :typename) == 'Group' && sources.is_a?(Hash) && !sources.empty?
+        raise EvidenceError, 'zero-ink carrier evidence is invalid'
+      end
+      verify_live_manifest_row!(row, 'zero-ink page owner')
+      saved[key] = sources
+    end
+    records = hash_value(stats, :zero_ink_text_deliveries)
+    records = [] if records.nil?
+    raise EvidenceError, 'zero-ink delivery ledger must be an Array' unless records.is_a?(Array)
+    provenance = Array(hash_value(stats, :source_provenance_objects)).select do |row|
+      hash_value(row, :source_kind) == 'zero_ink_text_span'
+    end
+    return {} if records.empty? && provenance.empty? && saved.empty?
+    zero = zero_ink_verifier!
+    original = hash_value(stats, :source_input_sha256) || hash_value(stats, :original_pdf_sha256)
+    parsed = hash_value(stats, :normalized_input_sha256) || hash_value(stats, :normalized_pdf_sha256)
+    unless original.is_a?(String) && original =~ /\A[0-9a-f]{64}\z/ && parsed == original
+      raise EvidenceError, 'zero-ink proof requires identical original and parsed PDF hashes'
+    end
+    by_id = {}
+    by_owner = {}
+    records.each do |record|
+      unless record.is_a?(Hash) && hash_value(record, :source_proof).is_a?(Hash)
+        raise EvidenceError, 'zero-ink delivery or source proof is malformed'
+      end
+      zero.verify_delivery!(record, original, requested_mode)
+      id = hash_value(record, :source_span_id)
+      owner = hash_value(record, :page_owner_id)
+      raise EvidenceError, 'duplicate zero-ink delivery' if by_id.key?(id)
+      by_id[id] = record
+      (by_owner[owner] ||= {})[id] = hash_value(record, :delivery_sha256)
+    end
+    unless zero.canonical(saved) == by_owner
+      raise EvidenceError, 'zero-ink deliveries differ from the saved page ledgers'
+    end
+    seen = {}
+    provenance.each do |row|
+      id = hash_value(row, :span_id)
+      record = by_id[id]
+      unless record && !seen[id] && hash_value(row, :object_id) == id &&
+             hash_value(row, :page) == hash_value(record, :page) &&
+             hash_value(row, :resulting_entity_ids) == [] &&
+             hash_value(row, :created_entity_type) == 'source_zero_ink' &&
+             hash_value(row, :renderer) == 'original_truetype_zero_ink' &&
+             zero.canonical(hash_value(row, :zero_ink_delivery)) == zero.canonical(record)
+        raise EvidenceError, 'zero-ink provenance is missing, duplicated or inconsistent'
+      end
+      seen[id] = true
+    end
+    unless seen.length == by_id.length
+      raise EvidenceError, 'zero-ink provenance set differs from the verified deliveries'
+    end
+    by_id
+  rescue EvidenceError
+    raise
+  rescue StandardError => error
+    raise EvidenceError, "zero-ink delivery invalid: #{error.message}"
+  end
+  private_class_method :verify_zero_ink_sources!
 
   def self.verify_delivery_record!(collection_name, index, record, namespaces,
                                    claim_rows = nil, strict = false)
@@ -3908,7 +4055,7 @@ module SketchupHostEvidence
   private_class_method :terminal_item_raster_fallback_authorized?
 
   def self.verify_raster_deliveries!(stats, manifest, requested_mode,
-                                     selected_pages)
+                                     selected_pages, zero_ink_ids = [])
     expected_mode = normalize_mode(requested_mode)
     pages = normalized_pages(selected_pages, stats)
     rows = manifest_claim_rows(manifest)
@@ -3994,15 +4141,18 @@ module SketchupHostEvidence
     expected_page_deliveries = pages.empty? ? page_delivery_pages.sort :
       (pages - source_pages).sort
     unless item_span_ids.uniq.length == item_span_ids.length &&
-           item_span_ids.sort == source_ids.map { |value| value.to_s }.sort
+           item_span_ids.sort == (source_ids - zero_ink_ids).sort
       raise EvidenceError, 'requested Raster item delivery set mismatch'
     end
-    if signatures.empty? ||
+    if (signatures.empty? && zero_ink_ids.empty?) ||
        page_delivery_pages.uniq.length != page_delivery_pages.length ||
        page_delivery_pages.sort != expected_page_deliveries
       raise EvidenceError, 'Raster page delivery set mismatch'
     end
-    unless Array(hash_value(stats, :source_provenance_objects)).empty? &&
+    physical_objects = Array(hash_value(stats, :source_provenance_objects)).reject do |row|
+      hash_value(row, :source_kind) == 'zero_ink_text_span' && zero_ink_ids.include?(hash_value(row, :span_id))
+    end
+    unless physical_objects.empty? &&
            Array(hash_value(stats, :page_text_delivery_records)).empty?
       raise EvidenceError, 'requested Raster contains non-raster delivery evidence'
     end
@@ -4185,7 +4335,7 @@ module SketchupHostEvidence
   end
   private_class_method :normalized_delivery_claim
 
-  def self.verify_source_sets!(stats, requested_mode, selected_pages)
+  def self.verify_source_sets!(stats, requested_mode, selected_pages, zero_ink_ids = [])
     source_ids = hash_value(stats, :text_source_span_ids)
     unless source_ids.uniq.length == source_ids.length &&
            source_ids.all? { |value| !value.to_s.strip.empty? }
@@ -4269,7 +4419,7 @@ module SketchupHostEvidence
       end
     end
     expected = source_ids.map { |value| value.to_s.strip }.sort
-    unless attempt_ids == expected
+    unless attempt_ids == expected - zero_ink_ids
       raise EvidenceError, 'source attempt set mismatch'
     end
     unless delivered_ids.uniq.sort == expected

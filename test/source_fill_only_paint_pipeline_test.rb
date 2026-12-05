@@ -15,6 +15,7 @@ class SourceFillOnlyPaintPipelineTest < Minitest::Test
     end
     def parse;@parse_count+=1;raise @parse_error if @parse_error;end
     def release;@release_count+=1;end
+    def page_count; 1; end
     def page_data(_page)
       @page_reads+=1
       {:source_content_streams=>[@original_stream],:content_streams=>[STREAM]}

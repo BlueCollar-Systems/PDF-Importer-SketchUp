@@ -1,6 +1,7 @@
 require 'minitest/autorun'
 require 'tmpdir'
 require 'base64'
+require_relative '../tools/sketchup_host_evidence'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/logger'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/pdf_parser'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/content_stream_parser'
@@ -359,6 +360,60 @@ class SourceZeroInkTest < Minitest::Test
     [:zero_ink_text_deliveries, :source_provenance_objects].each do |field|
       changed = Marshal.load(Marshal.dump(stats)); changed[field] = []
       refute IMP::QAReport.validate_representation_fidelity(changed)[:ready]
+    end
+  end
+
+  def host_blank_case(mode = :text3d)
+    page = Page.new(true)
+    records = Z.persist!(page, [proof], mode, :media_box => [0, 0, 288, 216],
+      :scale => 1.0, :page_rotation => 0, :y_offset => 0.0)
+    stats = zero_stats(records)
+    stats.merge!(:requested_text_mode => mode, :import_session_id => 'synthetic', :inline_images_detected => 0,
+      :representation_fidelity => { :ready => true }, :import_contract_ready => { :ready => true })
+    SketchupHostEvidence::REQUIRED_LEDGER_COLLECTIONS.each { |name| stats[name] ||= [] }
+    digests = { records[0]['source_span_id'] => records[0]['delivery_sha256'] }
+    owner = { 'typename' => 'Group', 'persistent_id' => 100, 'entity_id' => 7,
+      'valid' => true, 'deleted' => false, 'children' => [],
+      'content_evidence' => { 'zero_ink_sources' => digests } }
+    [stats, owner, page]
+  end
+
+  def test_strict_host_verifier_accepts_source_proven_blank_with_no_visible_entity
+    [:text3d, :raster].each do |mode|
+      stats, owner, page = host_blank_case(mode)
+      assert SketchupHostEvidence.verify_delivery_evidence!(stats, [owner], mode, [1])
+      actual = SketchupHostEvidence.send(:snapshot_zero_ink_sources!, page, 'Group')
+      assert_equal owner['content_evidence']['zero_ink_sources'], actual
+    end
+  end
+
+  def test_strict_host_verifier_rejects_invalid_claims_and_lost_page_ledger
+    stats, owner, _page = host_blank_case
+    changes = [
+      lambda { |s, _| s[:source_input_sha256] = '0' * 64 },
+      lambda { |s, _| s[:zero_ink_text_deliveries] = [] },
+      lambda { |s, _| s[:zero_ink_text_deliveries].first['delivery_sha256'] = 'f' * 64 },
+      lambda { |s, _| s[:source_provenance_objects] << s[:source_provenance_objects].first },
+      lambda { |s, _| s[:source_provenance_objects].first[:resulting_entity_ids] = ['persistent_id:100'] },
+      lambda { |s, _| s[:source_provenance_objects].first[:source_kind] = 'text_span' },
+      lambda { |s, _| s[:source_provenance_objects] << { :source_kind => 'text_span', :resulting_entity_ids => [] } },
+      lambda { |s, _| s[:source_provenance_objects] << { :span_id => s[:text_source_span_ids].first,
+        :source_kind => 'text_span', :resulting_entity_ids => ['persistent_id:100'] } },
+      lambda { |_, o| o['persistent_id'] += 1 },
+      lambda { |_, o| o['content_evidence'] = nil },
+      lambda { |_, o| o['content_evidence']['zero_ink_sources'].clear }
+    ]
+    changes.each do |change|
+      edited, changed_owner = Marshal.load(Marshal.dump([stats, owner]))
+      change.call(edited, changed_owner)
+      assert_raises(SketchupHostEvidence::EvidenceError) do
+        SketchupHostEvidence.verify_delivery_evidence!(edited, [changed_owner], :text3d, [1])
+      end
+    end
+    altered = Marshal.load(Marshal.dump(owner))
+    altered['content_evidence']['zero_ink_sources'].clear
+    assert_raises(SketchupHostEvidence::EvidenceError) do
+      SketchupHostEvidence.verify_reopen_continuity!([owner], [altered])
     end
   end
 

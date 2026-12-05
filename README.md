@@ -11,6 +11,9 @@ Import PDF vector geometry as native editable SketchUp edges with arc reconstruc
 
 ### Quick Install (SketchUp 2017 Make through current Pro)
 
+Jump to the [importer overview](#overview), [installation guide](#installation)
+or [host compatibility](HOST_COMPATIBILITY.md).
+
 1. Download `SketchUp-PDF-Importer_v3.7.185.rbz` from the [v3.7.185 release](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/releases/tag/v3.7.185) (do **not** rename or unzip `.rbz`).
 2. In SketchUp, open **Window → Extension Manager** (or **Extensions → Extension Manager**), click **Install Extension**, and select the downloaded `.rbz`.
 3. Use **File → Import PDF Vectors…** (or **Extensions → PDF Vector Importer → Import PDF Vectors…**), choose your PDF and options, and click **Import**.
@@ -60,9 +63,11 @@ use the same validation.
 - Measured in SketchUp Make 2017 on five real handrail sheets: all five
   import, with the same line and face counts as v3.7.183, in 23.6 to 30.6
   seconds (v3.7.183: 24.4 to 31.3 seconds).
-- Known limits: SketchUp 2022 and later were not run for this version. The
-  stricter line check proposed in [PR #128](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/pull/128)
-  remains a draft, pending native SketchUp validation.
+- Testing for this release covered SketchUp Make 2017. In v3.7.185 a short
+  gap or shifted edge can pass the line check. Compare small joins and
+  nearby parallel edges against the source PDF before using the model.
+  The stricter check was merged after this release and is included in
+  the local v3.7.186 test candidate. [PR #128](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/pull/128)
 
 ### Recent fixes (v3.7.184, withdrawn)
 
@@ -105,9 +110,9 @@ Known limits:
 
 ### Test candidate (v3.7.182)
 
-The version badge on this draft stays at the published v3.7.183. The notes
-below describe unreleased stroke, fill, and picture work. They do not publish
-a release, and the v3.7.183 notes above do not certify them.
+These notes describe stroke, fill and picture work evaluated in the
+v3.7.182 test candidate. See the v3.7.183 notes above for that release’s
+tested changes.
 
 - Combines the v3.7.181 fill-work and picture-bound changes with repaired
   queued stroke construction. All hosts use the existing `add_edges` route;
@@ -358,7 +363,7 @@ a release, and the v3.7.183 notes above do not certify them.
 - Deliver recovered characters for text a PDF stores as raw glyph codes, using only this host's own positioned span evidence (or an exact unique positional bind). Ambiguous Poppler-only binds are refused so readable wrong numbers never replace obvious garbage.
 - Report text a PDF delivers as raw glyph codes instead of characters. Detection is from the font dictionaries; drawing is unchanged.
 
-### This draft (unreleased)
+### Earlier development notes
 
 - Embedded image callouts cover earlier drawing marks while later source text remains visible. Display order is checked against the renderer's actual source references and original PDF clipping instructions; source image pixels, XY placement and requested text representations remain unchanged. Unproved image order is reported explicitly.
 - Text that needs a display offset retains its original geometry, source identity and local transform inside a dedicated parent created before the text. Saved/reopened verification checks that parent's exact Z offset, ownership, visibility and neutral material, alongside the original text certificates.
@@ -775,25 +780,9 @@ bc_pdf_vector_importer/
 
 ## Compatibility
 
-See **[HOST_COMPATIBILITY.md](HOST_COMPATIBILITY.md)** (SketchUp hosts) and **[COMPATIBILITY.md](COMPATIBILITY.md)** (Ruby 2.2 language rules). Summary:
-
-| SketchUp Version | Ruby Version | Status |
-|-----------------|-------------|--------|
-| Make 2017 | 2.2.4 | ✅ Verified for the v3.7.100 live-host gate; current source passes exact Ruby 2.2.4 CI parse/smoke |
-| Pro 2017 | 2.2.4 | ⚠️ Expected — exact Ruby 2.2.4 CI parse/smoke, no dedicated Pro host evidence |
-| 2018–2019 | 2.5.x | ⚠️ Expected |
-| 2020–2023 | 2.7.x | ⚠️ Expected |
-| 2024 | 3.2.2 | ⚠️ Expected |
-| 2025 | 3.2.x+ | ⚠️ Expected |
-| Current Pro release | verify actual Ruby | ⚠️ Expected until host-tested |
-| 2014–2016 | 2.0.x | ⚠️ Expected only after dedicated host verification |
-
-Evidence levels:
-- `✅ Verified`: named host/version validation evidence captured; later source
-  revisions still rely on their stated CI evidence until that host is rerun.
-- `⚠️ Expected`: exact-runtime CI or syntax compatibility exists, but no named
-  host-run evidence has been captured.
-- `❌ Not supported`: outside maintained/tested compatibility scope.
+The minimum host is SketchUp 2017. For the embedded Ruby version and recorded
+native tests for each SketchUp release, see the [host compatibility table](HOST_COMPATIBILITY.md).
+Extension code must also follow the [Ruby 2.2 language rules](COMPATIBILITY.md).
 
 ---
 
