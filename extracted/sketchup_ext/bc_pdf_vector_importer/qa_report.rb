@@ -3010,6 +3010,9 @@ module BlueCollarSystems
         text_mode = format_text_mode(extra['text_mode'])
         pdf_name = File.basename(input['file'].to_s)
         pdf_name = 'the PDF' if pdf_name.empty?
+        if extra['open_failure'].is_a?(Hash)
+          return "Import refused for #{pdf_name}. #{extra['open_failure']['message']}".strip
+        end
 
         parts = []
         status = extra['result_status'].to_s

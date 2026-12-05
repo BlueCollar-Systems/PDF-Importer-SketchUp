@@ -2146,6 +2146,37 @@ class SketchupHostEvidenceTest < Minitest::Test
     assert_match(/geometry/i, error.message)
   end
 
+  def test_first_heal_only_accepts_exact_face_bounds_predicted_by_source_vertices
+    bounds = FakeBounds.new(FakePoint.new(0,0,0), FakePoint.new(1,1,0))
+    snapshot = lambda do |cached_max_y, middle|
+      points = [[0,0,0], [1,0,0], [1,1,0], [middle,0.5,0], [0,1,0]].map { |v| FakePoint.new(*v) }
+      face_bounds = FakeBounds.new(FakePoint.new(0,0,0), FakePoint.new(1,cached_max_y,0))
+      face = FakeFace.new(14, [FakeLoop.new(points)], :bounds => face_bounds)
+      SketchupHostEvidence.snapshot_entities([FakeGroup.new(13, [face], :bounds => bounds)], :compact => true)
+    end
+    source = snapshot.call(1.0014, 0.25)
+    healed = snapshot.call(1, 0.25)
+    raw = source.first.fetch('geometry_evidence')
+    actual = healed.first.fetch('geometry_evidence')
+    refute_equal raw['sha256'], actual['sha256']
+    assert_equal raw.fetch('vertex_derived_face_bounds_sha256'), actual['sha256']
+    assert_equal raw.fetch('boundary_sha256'), actual.fetch('boundary_sha256')
+    assert SketchupHostEvidence.verify_host_heal_preservation!(source, healed)
+    assert SketchupHostEvidence.verify_reopen_continuity!(healed, snapshot.call(1, 0.25))
+    [snapshot.call(1.0001, 0.25), snapshot.call(1, 0.75)].each do |different|
+      assert_raises(SketchupHostEvidence::EvidenceError) do
+        SketchupHostEvidence.verify_host_heal_preservation!(source, different)
+      end
+    end
+    assert_raises(SketchupHostEvidence::EvidenceError) do
+      SketchupHostEvidence.verify_reopen_continuity!(source, healed)
+    end
+    raw.delete('sha256')
+    assert_raises(SketchupHostEvidence::EvidenceError) do
+      SketchupHostEvidence.verify_host_heal_preservation!(source, healed)
+    end
+  end
+
   def test_host_heal_preservation_rejects_digest_drift_even_with_equal_compact_topology
     before = compact_heal_manifest('a' * 64)
     healed = Marshal.load(Marshal.dump(before))

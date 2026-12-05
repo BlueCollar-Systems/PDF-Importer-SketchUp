@@ -115,6 +115,7 @@ jobs:
           ruby test/pdf_salvage_memo_integrity_test.rb
           ruby test/pdf_salvage_screen_recovery_test.rb
           ruby test/pdf_salvage_repair_warning_test.rb
+          ruby test/salvage_refusal_report_test.rb
           ruby test/logger_isolation_test.rb
           ruby test/logger_buffer_test.rb
           ruby test/poppler_output_path_alphabet_test.rb
@@ -196,6 +197,7 @@ jobs:
           ruby test/page_representation_transform_test.rb
           ruby test/svg_3d_text_font_gap_attribution_test.rb
           ruby test/covered_clip_fill_test.rb
+          ruby test/primitive_boundary_recognition_test.rb
           ruby test/compound_fill_closed_contour_test.rb
           ruby test/planar_white_knockout_test.rb
           ruby test/planar_region_partition_test.rb

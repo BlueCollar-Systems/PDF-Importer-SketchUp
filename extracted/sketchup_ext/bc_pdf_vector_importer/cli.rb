@@ -163,13 +163,14 @@ module BlueCollarSystems
           Logger.info('CLI', salvage_note) if salvage_note
           Logger.warn('CLI', PdfSalvage::DAMAGED_PDF_WARNING) if pdf_repaired == true
         rescue PdfSalvage::SalvageError => e
-          report = QAReport.build_open_failure(pdf_path, import_opts, 'encrypted', e.message)
+          reason = PdfOpenGate.inspect_path(pdf_path)[:reason] || 'unreadable'
+          report = QAReport.build_open_failure(pdf_path, import_opts, reason, e.message)
           report_path = write_report(report, pdf_path, output_dir, cli_opts[:report])
           return {
             ok: false,
             summary: {
               status: 'refused',
-              reason: 'encrypted',
+              reason: reason,
               message: e.message,
               report: report_path
             }

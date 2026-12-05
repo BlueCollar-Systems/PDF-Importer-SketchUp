@@ -90,12 +90,14 @@ module BlueCollarSystems
           cleaned << pt if d > 0.0005
         end
         return nil if cleaned.length < 2
+        # Retain the terminal vertex even when it is a short step from its neighbor.
+        cleaned << points.last unless cleaned.last == points.last
 
-        # Classify type
-        is_closed = subpath.closed ||
-          (cleaned.length >= 3 &&
-           Math.sqrt((cleaned.first[0] - cleaned.last[0])**2 +
-                     (cleaned.first[1] - cleaned.last[1])**2) < 0.01)
+        # Recognition describes the boundary of the painted shape. PDF fills
+        # implicitly close each contour. An open stroke can enclose an area
+        # when its source endpoint returns exactly to its start.
+        returns_to_start = subpath.segments.first.points.first == subpath.segments.last.points.last
+        is_closed = subpath.closed || path.fill || (cleaned.length >= 3 && returns_to_start)
 
         # Compute bounding box
         xs = cleaned.map { |p| p[0] }
@@ -111,8 +113,6 @@ module BlueCollarSystems
         # Determine type
         ptype = if cleaned.length == 2
                   :line
-                elsif is_closed && cleaned.length >= 6
-                  :closed_loop
                 elsif is_closed
                   :closed_loop
                 else

@@ -5154,7 +5154,13 @@ module BlueCollarSystems
           original = PDFParser.new(source_path)
           begin
             original.parse
-            cache[:parser],cache[:owned] = original,true
+            if original.page_count > 0 && original.page_count == prepared_parser.page_count
+              cache[:parser],cache[:owned] = original,true
+            else
+              cache[:source_unavailable] = "Original page count is #{original.page_count} and " \
+                "prepared page count is #{prepared_parser.page_count}. Original page mapping is unavailable."
+              original.release
+            end
           rescue StandardError => error
             original.release
             cache[:source_unavailable] = error.message

@@ -7,8 +7,8 @@ class OriginalAnnotationPipelineTest < Minitest::Test
 
   class Parser
     attr_reader :parse_count, :release_count
-    attr_accessor :parse_error
-    def initialize; @parse_count = @release_count = 0; end
+    attr_accessor :parse_error, :page_count
+    def initialize; @parse_count = @release_count = 0; @page_count = 1; end
     def parse
       @parse_count += 1
       raise @parse_error if @parse_error
@@ -113,5 +113,20 @@ class OriginalAnnotationPipelineTest < Minitest::Test
     report = @stats[:original_annotation_ink].first
     assert_equal 'ORIGINAL_SOURCE_UNPROVEN_EXISTING_IMPORT_UNCHANGED',report[:composite_status]
     assert_match(/unsupported original object stream/,report[:composite_reason])
+  end
+
+  def test_optional_original_with_a_different_page_inventory_keeps_the_recovered_drawing
+    recovered = Parser.new
+    @parser.page_count = 0
+    with_pipeline do
+      Importer.apply_original_annotation_microstrokes!(Builder.new(@page_group), @model, @stats, @opts,
+        'original.pdf', 'prepared.pdf', recovered, 1, 2.0, @layer)
+    end
+    assert_empty @delivered
+    report = @stats[:original_annotation_ink].first
+    assert_equal 'ORIGINAL_SOURCE_UNPROVEN_EXISTING_IMPORT_UNCHANGED', report[:composite_status]
+    assert_match(/original page count is 0.*prepared page count is 1/i, report[:composite_reason])
+    assert_equal 1, @parser.release_count
+    assert_equal 0, recovered.release_count
   end
 end

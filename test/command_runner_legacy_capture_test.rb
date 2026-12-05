@@ -35,6 +35,17 @@ class CommandRunnerLegacyCaptureTest < Minitest::Test
     assert_equal [], Dir.entries(@parent) - ['.', '..']
   end
 
+  def test_legacy_capture_selects_both_windows_hosts_with_embedded_ruby_22
+    host = Struct.new(:version)
+    %w[17.2 18.0].each do |version|
+      assert Subject.send(:legacy_native_runtime?, host.new(version), '2.2.4', 'x64-mingw32')
+    end
+    refute Subject.send(:legacy_native_runtime?, host.new('18.0'), '2.2.4', 'x86_64-darwin')
+    refute Subject.send(:legacy_native_runtime?, host.new('18.0'), '2.5.1', 'x64-mingw32')
+    refute Subject.send(:legacy_native_runtime?, host.new('19.0'), '2.2.4', 'x64-mingw32')
+    refute Subject.send(:legacy_native_runtime?, nil, '2.2.4', 'x64-mingw32')
+  end
+
   def test_separate_binary_stdout_stderr_exceed_pipe_capacity_without_threads
     code = "STDOUT.binmode; STDERR.binmode; STDOUT.write([0,255,10,13].pack('C*')*40000); STDERR.write([255,0,13,10].pack('C*')*40000)"
     value = run_child(code)
@@ -126,6 +137,24 @@ class CommandRunnerLegacyCaptureTest < Minitest::Test
       assert run_child('exit 0')[:ok]
     end
     assert_capture_removed
+  end
+
+  def test_only_the_packaged_ghostscript_cli_uses_legacy_capture
+    support = File.expand_path('../extracted/sketchup_ext/bc_pdf_vector_importer', File.dirname(__FILE__))
+    packaged = File.join(support, 'Ghostscript', 'bin', 'gswin64c.exe')
+    other = File.join(@parent, 'gswin64c.exe')
+    File.open(other, 'wb') { |f| f.write('synthetic unexecuted helper') }
+    Subject.stub(:legacy_native_runtime?, true) do
+      assert Subject.send(:legacy_bundled_capture?, [packaged, '-v'])
+      Dir.chdir(File.dirname(packaged)) do
+        refute Subject.send(:legacy_bundled_capture?, ['gswin64c.exe'])
+      end
+      refute Subject.send(:legacy_bundled_capture?, [other])
+      refute Subject.send(:legacy_bundled_capture?, [File.join(support, 'Library', 'bin', 'gswin64c.exe')])
+    end
+    Subject.stub(:legacy_native_runtime?, false) do
+      refute Subject.send(:legacy_bundled_capture?, [packaged])
+    end
   end
 
   def test_real_heartbeat_is_pulsed_during_file_capture_wait

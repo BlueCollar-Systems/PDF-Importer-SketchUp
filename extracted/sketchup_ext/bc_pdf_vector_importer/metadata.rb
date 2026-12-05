@@ -6,7 +6,7 @@
 
 module BlueCollarSystems
   module PDFVectorImporter
-    VERSION = '3.7.185'.freeze
+    VERSION = '3.7.186'.freeze
 
     module Metadata
 

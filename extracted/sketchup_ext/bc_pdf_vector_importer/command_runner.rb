@@ -148,8 +148,8 @@ module BlueCollarSystems
         }
       end
 
-      # Only the three bundled native Poppler CLIs use this direct-child path.
-      # SketchUp 2017's Ruby 2.2 can stall in the Open3/thread capture path even
+      # Only the packaged Poppler and Ghostscript CLIs use this direct-child path.
+      # SketchUp 2017 and 2018 use the Ruby 2.2 runtime that can stall in Open3 even
       # when a direct spawn of the same helper completes. This does not change
       # execution or process-tree cleanup for external programs or wrappers.
       def self.legacy_bundled_capture?(cmd)
@@ -157,17 +157,23 @@ module BlueCollarSystems
       end
       private_class_method :legacy_bundled_capture?
 
-      def self.legacy_native_runtime?
-        defined?(Sketchup) && Sketchup.respond_to?(:version) &&
-          Sketchup.version.to_s.split('.').first == '17' &&
-          RUBY_VERSION.start_with?('2.2.') && RUBY_PLATFORM =~ /mswin|mingw/
+      def self.legacy_native_runtime?(host = (Sketchup if defined?(Sketchup)),
+                                      ruby_version = RUBY_VERSION, platform = RUBY_PLATFORM)
+        host.respond_to?(:version) && %w[17 18].include?(host.version.to_s.split('.').first) &&
+          ruby_version.start_with?('2.2.') && platform =~ /mswin|mingw/
       end
       private_class_method :legacy_native_runtime?
 
       def self.bundled_native_cli_path?(path)
-        name = File.basename(path.to_s.tr('\\', '/')).downcase
-        return false unless %w[pdftotext.exe pdffonts.exe pdftocairo.exe].include?(name)
-        expected = File.expand_path(File.join(File.dirname(__FILE__), 'Library', 'bin', name))
+        candidate = path.to_s.tr('\\', '/')
+        return false unless candidate.include?('/')
+        name = File.basename(candidate).downcase
+        directory = case name
+                    when 'gswin64c.exe' then 'Ghostscript'
+                    when 'pdftotext.exe', 'pdffonts.exe', 'pdftocairo.exe' then 'Library'
+                    else return false
+                    end
+        expected = File.expand_path(File.join(File.dirname(__FILE__), directory, 'bin', name))
         actual = File.expand_path(path.to_s)
         return false unless actual.tr('\\', '/').casecmp(expected.tr('\\', '/')) == 0
         return false unless File.file?(actual) && !File.symlink?(actual)
