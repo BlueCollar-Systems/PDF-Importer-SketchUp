@@ -33,10 +33,15 @@ module BlueCollarSystems
         failed = failed_page_records(stats)
         undelivered = undelivered_text_summary(stats)
         fill_failures = Array(stat_value(stats, :fill_delivery_failures))
-        problems = !failed.empty? || undelivered[:count] > 0 || !fill_failures.empty?
+        repair_note = pdf_repair_note(stats)
+        problems = !failed.empty? || undelivered[:count] > 0 ||
+                   !fill_failures.empty? || !repair_note.empty?
         head = problems ? 'PDF import finished with problems' : 'PDF import complete'
         line = "#{head} — #{pg} page#{pg == 1 ? '' : 's'}, " \
                "#{edges} edges, #{text} text#{time_str}."
+        # A damaged PDF Poppler had to rebuild: said first, because parts of
+        # the drawing may be missing.
+        line += ' ' + repair_note unless repair_note.empty?
         raster = raster_fallback_pages(stats)
         unless raster.empty?
           line += " Raster image page#{raster.length == 1 ? '' : 's'}: " +
@@ -131,6 +136,14 @@ module BlueCollarSystems
       def self.stat_value(entry, key)
         return nil unless entry.is_a?(Hash)
         entry.key?(key) ? entry[key] : entry[key.to_s]
+      end
+
+      # The damaged-PDF sentence when salvage had to rebuild the file, else ''.
+      def self.pdf_repair_note(stats)
+        return '' unless stat_value(stats, :pdf_repaired) == true
+        stat_value(stats, :pdf_repair_note).to_s.strip
+      rescue StandardError
+        ''
       end
 
       def self.lineweight_approximations(stats)

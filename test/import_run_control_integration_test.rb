@@ -4,6 +4,7 @@ require 'minitest/autorun'
 require 'tmpdir'
 require 'digest'
 require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/page_selection'
+require_relative '../extracted/sketchup_ext/bc_pdf_vector_importer/pdf_salvage'
 
 class ImportRunControlIntegrationTest < Minitest::Test
   MAIN = File.read(File.expand_path(
@@ -135,10 +136,36 @@ class ImportRunControlIntegrationTest < Minitest::Test
     end
   end
 
+  # K7: a damaged PDF that salvage had to rebuild reaches every page call and
+  # the final import stats, once, with the shared damaged-PDF sentence.
+  def test_resumable_damaged_pdf_repair_reaches_pages_and_final_stats
+    with_lineage_pipeline(true, true) do |rows, _source, _prepared, _note, result, warnings|
+      assert rows.all? { |stats| stats[:observed_pdf_repaired] == true }
+      assert_equal true, result[:pdf_repaired]
+      assert_equal BlueCollarSystems::PDFVectorImporter::PdfSalvage::DAMAGED_PDF_WARNING,
+                   result[:pdf_repair_note]
+      assert_equal 1, warnings.count(
+        BlueCollarSystems::PDFVectorImporter::PdfSalvage::DAMAGED_PDF_WARNING
+      ), 'the import log carries the warning once'
+    end
+  end
+
+  # An annotation-only or empty-password normalization is not a repair.
+  def test_resumable_normalization_without_damage_records_no_repair
+    with_lineage_pipeline(true, false) do |rows, _source, _prepared, _note, result, warnings|
+      assert rows.all? { |stats| stats[:observed_pdf_repaired] == false }
+      refute result.key?(:pdf_repaired)
+      refute result.key?(:pdf_repair_note)
+      refute_includes warnings,
+                      BlueCollarSystems::PDFVectorImporter::PdfSalvage::DAMAGED_PDF_WARNING
+    end
+  end
+
   # Execute the real resumable handoff, normalization branch and lineage writer.
   # Geometry/host orchestration is replaced at its boundary; no CAD work is
   # necessary to reproduce the lost note between these production methods.
-  def with_lineage_pipeline(normalized)
+  # repaired nil keeps the older two-value salvage result.
+  def with_lineage_pipeline(normalized, repaired = nil)
     Dir.mktmpdir('resumable-lineage') do |dir|
       source = File.join(dir, 'source.pdf')
       prepared = normalized ? File.join(dir, 'prepared.pdf') : source
@@ -151,6 +178,8 @@ class ImportRunControlIntegrationTest < Minitest::Test
         module Logger
           def self.reset; end
           def self.info(*); end
+          def self.warnings; @warnings ||= []; end
+          def self.warn(_context, message); warnings << message; end
           def self.flush_log; end
           def self.log_path; nil; end
         end
@@ -165,6 +194,9 @@ class ImportRunControlIntegrationTest < Minitest::Test
             attr_accessor :result
             def prepare_if_needed(*); result; end
             def cleanup(*); end
+            def repair_report_fields(repaired)
+              BlueCollarSystems::PDFVectorImporter::PdfSalvage.repair_report_fields(repaired)
+            end
           end
         end
         module ImportRunControl
@@ -203,7 +235,10 @@ class ImportRunControlIntegrationTest < Minitest::Test
           def self.confirm_large_pdf!(*); true; end
         end
       RUBY
-      scope.const_get(:PdfSalvage).result = [prepared, note]
+      scope.const_get(:PdfSalvage).const_set(:DAMAGED_PDF_WARNING,
+        BlueCollarSystems::PDFVectorImporter::PdfSalvage::DAMAGED_PDF_WARNING)
+      scope.const_get(:PdfSalvage).result =
+        repaired.nil? ? [prepared, note] : [prepared, note, repaired]
       outer = MAIN[/    def self\.run_resumable_pipeline.*?(?=    def self\.create_resumable_page_group!)/m]
       lineage = MAIN[/    def self\.record_source_lineage!.*?(?=    def self\.finalize_import_diagnostics!)/m]
       preparation = MAIN[/      salvage_note = nil\n      if opts\[:prepared_parser\].*?(?=      if parser\.page_count == 0)/m]
@@ -223,6 +258,7 @@ class ImportRunControlIntegrationTest < Minitest::Test
         "source_path = path\n" + preparation +
         "stats = {}\nrecord_source_lineage!(stats, source_path, path, salvage_note, opts)\n" \
         "stats[:observed_defer_view_fit] = opts[:defer_view_fit]\n" \
+        "stats[:observed_pdf_repaired] = pdf_repaired\n" \
         "stats[:next_y_offset] = 0\nstats\nend", __FILE__, __LINE__)
       result = scope.run_resumable_pipeline(nil, source,
         :pages => [1, 2], :text_mode => :text3d, :group_per_page => true,
@@ -232,7 +268,8 @@ class ImportRunControlIntegrationTest < Minitest::Test
       assert_equal 'success', result[:result_status]
       assert_equal [1, 2], result[:observed_final_fit_pages]
       assert result[:observed_pages].all? { |row| row[:observed_defer_view_fit] == true }
-      yield result[:observed_pages], source, prepared, note
+      yield result[:observed_pages], source, prepared, note, result,
+            scope.const_get(:Logger).warnings
     end
   end
 end

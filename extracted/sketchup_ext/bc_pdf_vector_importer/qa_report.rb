@@ -406,6 +406,9 @@ module BlueCollarSystems
         # Raw step-down rows remain untouched in the detailed report.
         warnings += Array(telemetry_value(stats, :page_step_downs)).uniq.length
         warnings += embedded_image_display_warnings(stats).length
+        # A damaged PDF Poppler had to rebuild: one warning for the whole PDF.
+        repair_note = pdf_repair_note(stats)
+        warnings += 1 if repair_note
         version = importer_version
 
         report = {
@@ -489,6 +492,11 @@ module BlueCollarSystems
           report_meta: build_report_meta(version),
           extra: extra_block(stats, warnings, degraded_renderers, opts)
         }
+        if repair_note
+          # Same keys as the Python importers (pdfcadcore build_pdf_repair_note).
+          report[:extra][:pdf_repaired] = true
+          report[:extra][:pdf_repair_note] = repair_note
+        end
         flags = pdf_interactive_flags(pdf_path)
         unless flags.empty?
           report[:extra][:pdf_interactive_flags] = flags
@@ -1138,6 +1146,13 @@ module BlueCollarSystems
             (fills_ok ? [] : ["undelivered_source_fills:#{fill_failures.length}"]),
           note: 'diagnostics stub — Report Doctor may recompute client-side'
         }
+      end
+
+      # The damaged-PDF sentence when salvage had to rebuild the file, else nil.
+      def pdf_repair_note(stats)
+        return nil unless telemetry_value(stats, :pdf_repaired) == true
+        note = telemetry_value(stats, :pdf_repair_note).to_s.strip
+        note.empty? ? nil : note
       end
 
       def telemetry_value(hash, key)
@@ -3136,6 +3151,9 @@ module BlueCollarSystems
         unless preserved_paint_pages.empty?
           parts << "Source contour strokes kept visible on #{preserved_paint_pages.length} page(s); fill-only text paint was not established"
         end
+
+        repair_note = extra['pdf_repair_note'].to_s.strip
+        parts << repair_note unless repair_note.empty?
 
         if warnings > 0
           parts << "#{warnings} warning#{'s' if warnings != 1} recorded — review the import log before production use"

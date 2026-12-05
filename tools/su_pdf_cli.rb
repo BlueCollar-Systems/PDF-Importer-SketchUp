@@ -173,8 +173,9 @@ def legacy_summary(summary)
     'output_dir' => summary[:output_dir],
     'import_report_path' => summary[:report],
     'primitives_json' => summary[:primitives_json],
-    'time_s' => summary[:elapsed_seconds]
-  }
+    'time_s' => summary[:elapsed_seconds],
+    'pdf_repaired' => summary[:pdf_repaired] == true
+  }.merge(summary[:pdf_repaired] == true ? { 'pdf_repair_note' => summary[:pdf_repair_note] } : {})
 end
 
 def main(argv)
@@ -202,6 +203,7 @@ def main(argv)
   summary = legacy_summary(result[:summary])
   File.write(opts[:json_out], JSON.pretty_generate(summary) + "\n", encoding: 'UTF-8') if opts[:json_out]
   puts JSON.pretty_generate(summary) unless opts[:quiet]
+  BlueCollarSystems::PDFVectorImporter::CLI.warn_repaired_pdf(result[:summary]) unless opts[:quiet]
   result[:ok] ? 0 : 1
 rescue OptionParser::ParseError => e
   $stderr.puts e.message
