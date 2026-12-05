@@ -71,7 +71,7 @@ class PdfNavigationLinkAppearanceTest < Minitest::Test
       refute p.page_has_annotation_appearances?(1)
       before=File.binread(source)
       IMP::DependencyResolver.stub(:find_ghostscript,nil) do
-        assert_equal [source,nil],PS.send(:prepare_uncached,source)
+        assert_equal [source,nil,false],PS.send(:prepare_uncached,source)
       end
       assert_equal before,File.binread(source)
     end
