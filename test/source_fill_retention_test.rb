@@ -255,16 +255,19 @@ class SourceFillRetentionTest < Minitest::Test
       refute builder.fill_delivery_failures.any? { |row| row[:partial_cleanup_verified] }
     end
   end
-  def test_deferred_nil_and_exception_retain_source_context_and_fail_the_page
+  def test_deferred_nil_and_exception_list_the_contour_and_keep_the_page
     [NilFaceEntities, RaisedFaceEntities].each do |entities_class|
       model = Fixture::Model.new
       definitions = RejectingDefinitions.new(entities_class)
       model.instance_variable_set(:@definitions, definitions)
       built = Builder.new(model,[],[],[0,0,300,300],:page_number=>2,:import_session_id=>'fictional-session')
       points=[point(1,2),point(1.02,2),point(1.02,2.0003),point(1,2.001),point(1,2)]
-      assert built.send(:draw_source_fill,Fixture::Entities.new,points,path,7,1,nil,[0,0,0],true)
-      error=assert_raises(Builder::FillDeliveryFailure) { built.send(:flush_deferred_small_faces!) }
-      row=error.fill_delivery_failures.first
+      owner=Fixture::Entities.new
+      assert built.send(:draw_source_fill,owner,points,path,7,1,nil,[0,0,0],true)
+      built.send(:flush_deferred_small_faces!)
+      assert_equal 1,built.fill_delivery_failures.length
+      row=built.fill_delivery_failures.first
+      assert_empty owner.to_a
       assert_equal 'scaled_fill_construction_failed',row[:reason]
       assert_equal 'original_pdf_fill',row[:source_kind]
       assert_equal [2,7,1],[row[:page],row[:path_index],row[:subpath_index]]
@@ -447,4 +450,140 @@ class SourceFillRetentionTest < Minitest::Test
       assert_equal JSON.parse(JSON.generate([row])),JSON.parse(JSON.generate(BlueCollarSystems::PDFVectorImporter::ImportHealth.snapshot[:fill_delivery_failures]))
     end
   end
+
+  class SecondFaceRejectedEntities < Fixture::Entities
+    def add_face(points)
+      @calls=(@calls || 0)+1
+      raise ArgumentError, 'fictional rejection of one contour' if @calls==2
+      super(points)
+    end
+  end
+  class ClearableEntities < Fixture::Entities
+    def clear!; @items.clear; true; end
+  end
+  class ClearableNilFaceEntities < NilFaceEntities
+    def clear!; @items.clear; true; end
+  end
+  # SketchUp 2017: no DefinitionList#remove; definitions report instances.
+  class Su2017Definitions < Fixture::Definitions
+    def initialize(entities_class)
+      super()
+      @entities_class=entities_class
+    end
+    def add(name)
+      definition=super(name)
+      definition.instance_variable_set(:@entities,@entities_class.new)
+      definition.define_singleton_method(:count_instances) { 0 }
+      definition
+    end
+  end
+
+  def micro(x)
+    [point(x,0),point(x+0.01,0),point(x+0.01,0.0003),point(x,0)]
+  end
+  def source_page(content)
+    Parser.new([content],nil).parse
+  end
+  def build_page(content,model=Fixture::Model.new(true))
+    built=Builder.new(model,source_page(content),[],[0,0,1300,900],
+                      :group_per_page=>false,:detect_arcs=>false,:import_fills=>true,:page_number=>6)
+    [built,built.build,model]
+  end
+
+  def test_one_rejected_micro_contour_keeps_the_rest_of_its_batch
+    model=Fixture::Model.new
+    definitions=RejectingDefinitions.new(SecondFaceRejectedEntities)
+    model.instance_variable_set(:@definitions,definitions)
+    built=Builder.new(model,[],[],[0,0,300,300],:page_number=>2)
+    owner=Fixture::Entities.new
+    [3,4,5].each_with_index { |index,offset| assert built.send(:draw_source_fill,owner,micro(offset),path,index,0,nil,[0,0,0],true) }
+    built.send(:flush_deferred_small_faces!)
+    assert_equal [4],built.fill_delivery_failures.map { |row| row[:path_index] }
+    row=built.fill_delivery_failures.first
+    assert_equal 'scaled_fill_construction_failed',row[:reason]
+    assert row[:partial_cleanup_verified]
+    refute row[:delivered]
+    definition=definitions.items.first
+    assert_equal 2,definition.entities.to_a.grep(Fixture::Face).length
+    assert_equal 1,owner.to_a.grep(Fixture::ComponentInstance).length
+    assert_empty definitions.removed
+  end
+
+  def test_sketchup_2017_without_definition_remove_discards_an_empty_failed_batch
+    [NilFaceEntities,RaisedFaceEntities].each do |entities_class|
+      model=Fixture::Model.new
+      model.instance_variable_set(:@definitions,Su2017Definitions.new(entities_class))
+      built=Builder.new(model,[],[],[0,0,300,300],:page_number=>7)
+      owner=Fixture::Entities.new
+      assert built.send(:draw_source_fill,owner,micro(0),path,9,0,nil,[0,0,0],true)
+      built.send(:flush_deferred_small_faces!)
+      assert_equal ['scaled_fill_construction_failed'],built.fill_delivery_failures.map { |row| row[:reason] }
+      assert_empty owner.to_a
+    end
+  end
+
+  def test_sketchup_2017_instance_failure_fails_the_page_without_stopping_the_run
+    model=Fixture::Model.new
+    model.instance_variable_set(:@definitions,Su2017Definitions.new(ClearableEntities))
+    built=Builder.new(model,[],[],[0,0,300,300],:page_number=>7)
+    owner=NilInstanceEntities.new
+    [4,9].each { |index| assert built.send(:draw_source_fill,owner,micro(0),path,index,0,nil,[0,0,0],true) }
+    error=assert_raises(Builder::FillDeliveryFailure) { built.send(:flush_deferred_small_faces!) }
+    refute_kind_of BlueCollarSystems::PDFVectorImporter::ImportRunControl::RollbackFailure,error
+    assert_equal [4,9],error.fill_delivery_failures.map { |row| row[:path_index] }
+    assert_equal 0,model.definitions.items.first.entities.length
+  end
+
+  def test_sketchup_2017_definition_with_unproven_instances_stays_terminal
+    definitions=Su2017Definitions.new(ClearableNilFaceEntities)
+    definitions.define_singleton_method(:add) do |name|
+      definition=super(name)
+      definition.define_singleton_method(:count_instances) { 1 }
+      definition
+    end
+    model=Fixture::Model.new
+    model.instance_variable_set(:@definitions,definitions)
+    built=Builder.new(model,[],[],[0,0,300,300],:page_number=>7)
+    assert built.send(:draw_source_fill,Fixture::Entities.new,micro(0),path,9,0,nil,[0,0,0],true)
+    assert_raises(Builder::FillRollbackFailure) { built.send(:flush_deferred_small_faces!) }
+  end
+
+  # Fictional coordinates with the same shape as the failing source fills:
+  # three PDF decimals on one line, closed and filled (zero painted area).
+  ZERO_AREA_TRIANGLE = "1200.12 812.499 m 1199.76 812.139 l 1199.64 812.019 l h f*\n"
+
+  def test_zero_area_source_triangle_is_skipped_from_its_pdf_decimals
+    built,result,model=build_page(ZERO_AREA_TRIANGLE)
+    assert_equal 1,result[:zero_area_source_fills_skipped]
+    assert_equal 0,result[:faces]
+    assert_empty result[:fill_delivery_failures]
+    assert_empty model.definitions.items
+    # The converted SketchUp points alone cannot prove it: float rounding in
+    # the inch conversion leaves a tiny nonzero cross product.
+    su=source_page(ZERO_AREA_TRIANGLE).first.subpaths.first.segments.map { |segment| segment.points.last }.map do |pt|
+      built.send(:pdf_to_su,pt[0],pt[1],0,0)
+    end
+    refute built.send(:proven_collinear_fill?,su)
+  end
+
+  def test_narrow_positive_source_sliver_is_still_built
+    sliver="1200.12 812.499 m 1199.76 812.139 l 1199.64 812.018 l h f*\n"
+    _built,result,_model=build_page(sliver)
+    assert_equal 0,result[:zero_area_source_fills_skipped]
+    assert_equal 1,result[:faces]
+    assert_empty result[:fill_delivery_failures]
+  end
+
+  def test_source_decimal_proof_rejects_computed_values_and_curves
+    b=builder
+    assert_equal Rational(240012,100),b.send(:source_decimal,2400.12)
+    assert_nil b.send(:source_decimal,0.1+0.2)
+    assert_nil b.send(:source_decimal,1.0e20)
+    assert_nil b.send(:source_decimal,Float::NAN)
+    refute b.send(:proven_zero_area_source_contour?,[[0.1+0.2,0.0],[1.0,1.0],[2.0,2.0]])
+    assert b.send(:proven_zero_area_source_contour?,[[5.5,5.5],[5.5,5.5],[5.5,5.5]])
+    curved=source_page("10 10 m 20 20 30 30 40 40 c 10 10 l h f*\n").first.subpaths.first
+    assert_nil b.send(:source_line_points,curved,[[10,10],[40,40],[10,10]])
+  end
+
 end
