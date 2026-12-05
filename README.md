@@ -14,7 +14,7 @@ Import PDF vector geometry as native editable SketchUp edges with arc reconstruc
 Jump to the [importer overview](#overview), [installation guide](#installation)
 or [host compatibility](HOST_COMPATIBILITY.md).
 
-1. Download `SketchUp-PDF-Importer_v3.7.185.rbz` from the [v3.7.185 release](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/releases/tag/v3.7.185) (do **not** rename or unzip `.rbz`).
+1. Download the `.rbz` file under **Assets** on the [latest release](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/releases/latest). Keep the file in its original `.rbz` format.
 2. In SketchUp, open **Window → Extension Manager** (or **Extensions → Extension Manager**), click **Install Extension**, and select the downloaded `.rbz`.
 3. Use **File → Import PDF Vectors…** (or **Extensions → PDF Vector Importer → Import PDF Vectors…**), choose your PDF and options, and click **Import**.
 
@@ -67,7 +67,7 @@ use the same validation.
   gap or shifted edge can pass the line check. Compare small joins and
   nearby parallel edges against the source PDF before using the model.
   The stricter check was merged after this release and is included in
-  the local v3.7.186 test candidate. [PR #128](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/pull/128)
+  v3.7.186. [PR #128](https://github.com/BlueCollar-Systems/PDF-Importer-SketchUp/pull/128)
 
 ### Recent fixes (v3.7.184, withdrawn)
 
