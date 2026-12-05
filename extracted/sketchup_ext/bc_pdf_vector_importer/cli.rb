@@ -76,6 +76,7 @@ module BlueCollarSystems
 
         result = run(opts)
         puts JSON.pretty_generate(result[:summary]) unless opts[:quiet]
+        warn_repaired_pdf(result[:summary]) unless opts[:quiet]
         result[:ok] ? 0 : 1
       rescue OptionParser::ParseError => e
         warn e.message
@@ -88,6 +89,13 @@ module BlueCollarSystems
           Logger.flush_log
         rescue StandardError
         end
+      end
+
+      # A damaged PDF Poppler had to rebuild: the output was written, but part
+      # of the drawing may be missing. Same stderr line as the Python CLIs.
+      def warn_repaired_pdf(summary)
+        return unless summary.is_a?(Hash) && summary[:pdf_repaired] == true
+        $stderr.puts("WARNING: #{summary[:pdf_repair_note]}")
       end
 
       def parse_args(argv)
@@ -147,9 +155,13 @@ module BlueCollarSystems
         # Round 18: normalize hostile PDFs (empty-password encryption,
         # damaged xref) through poppler BEFORE the open gate judges them —
         # viewers open these files, so the importer must too.
+        source_pdf_path = pdf_path
+        salvage_note = nil
+        pdf_repaired = false
         begin
-          pdf_path, salvage_note = PdfSalvage.prepare_if_needed(pdf_path)
+          pdf_path, salvage_note, pdf_repaired = PdfSalvage.prepare_if_needed(pdf_path)
           Logger.info('CLI', salvage_note) if salvage_note
+          Logger.warn('CLI', PdfSalvage::DAMAGED_PDF_WARNING) if pdf_repaired == true
         rescue PdfSalvage::SalvageError => e
           report = QAReport.build_open_failure(pdf_path, import_opts, 'encrypted', e.message)
           report_path = write_report(report, pdf_path, output_dir, cli_opts[:report])
@@ -182,6 +194,7 @@ module BlueCollarSystems
         end
 
         stats, payload = extract_pdf(pdf_path, import_opts, cli_opts)
+        record_salvage!(stats, source_pdf_path, pdf_path, salvage_note, pdf_repaired)
         # Do not materialize an output tree until extraction (including the
         # all-pages source-identity gate) has completed successfully.
         FileUtils.mkdir_p(output_dir)
@@ -196,24 +209,24 @@ module BlueCollarSystems
           end
         end
 
-        {
-          ok: true,
-          summary: {
-            status: 'ok',
-            input: pdf_path,
-            output_dir: output_dir,
-            report: report_path,
-            primitives_json: primitive_path,
-            pages: stats[:pages],
-            primitives: stats[:primitives],
-            text: stats[:extracted_text_items],
-            paths: stats[:paths],
-            xobjects: stats[:xobjects],
-            embedded_images: stats[:embedded_images],
-            embedded_image_dir: import_opts[:embedded_image_dir],
-            elapsed_seconds: stats[:elapsed_seconds]
-          }
+        summary = {
+          status: 'ok',
+          input: pdf_path,
+          output_dir: output_dir,
+          report: report_path,
+          primitives_json: primitive_path,
+          pages: stats[:pages],
+          primitives: stats[:primitives],
+          text: stats[:extracted_text_items],
+          paths: stats[:paths],
+          xobjects: stats[:xobjects],
+          embedded_images: stats[:embedded_images],
+          embedded_image_dir: import_opts[:embedded_image_dir],
+          elapsed_seconds: stats[:elapsed_seconds],
+          pdf_repaired: stats[:pdf_repaired] == true
         }
+        summary[:pdf_repair_note] = stats[:pdf_repair_note] if summary[:pdf_repaired]
+        { ok: true, summary: summary }
       ensure
         Logger.flush_log
         PdfSalvage.cleanup(pdf_path) if defined?(PdfSalvage)
@@ -542,6 +555,33 @@ module BlueCollarSystems
         return File.expand_path(requested.to_s) if requested && !requested.to_s.strip.empty?
         base = File.basename(pdf_path.to_s, '.pdf')
         File.join(Dir.pwd, "#{base}_sketchup_cli")
+      end
+
+      # Salvage runs before the stats exist, so carry what it did onto them:
+      # the note, the lineage from the chosen PDF to the copy actually read,
+      # and the damaged-PDF warning when Poppler had to rebuild the file.
+      def record_salvage!(stats, source_path, read_path, salvage_note, pdf_repaired)
+        source = File.expand_path(source_path.to_s)
+        read = File.expand_path(read_path.to_s)
+        source_sha256 = file_sha256(source)
+        read_sha256 = read == source ? source_sha256 : file_sha256(read)
+        stats[:salvage_note] = salvage_note
+        stats[:source_lineage] = {
+          original_pdf_path: source,
+          original_pdf_sha256: source_sha256,
+          immutable_pdf_path: source,
+          immutable_pdf_sha256: source_sha256,
+          normalized_pdf_path: read,
+          normalized_pdf_sha256: read_sha256,
+          salvage_note: salvage_note
+        }
+        stats.merge!(PdfSalvage.repair_report_fields(pdf_repaired == true))
+      end
+
+      def file_sha256(path)
+        Digest::SHA256.file(path).hexdigest
+      rescue StandardError
+        nil
       end
 
       def write_report(report, pdf_path, output_dir, requested)

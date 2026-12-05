@@ -114,6 +114,7 @@ jobs:
           ruby test/pdf_navigation_link_appearance_test.rb
           ruby test/pdf_salvage_memo_integrity_test.rb
           ruby test/pdf_salvage_screen_recovery_test.rb
+          ruby test/pdf_salvage_repair_warning_test.rb
           ruby test/logger_isolation_test.rb
           ruby test/logger_buffer_test.rb
           ruby test/poppler_output_path_alphabet_test.rb

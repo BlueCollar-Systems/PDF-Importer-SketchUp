@@ -702,6 +702,8 @@ Python importers (**FreeCAD, LibreCAD, Blender**) **fail closed** at open time v
 SketchUp runs the same cheap byte-level checks and also **fails closed** if the gate itself errors (`reason: unreadable`), recording an open-failure `import_report.json` instead of admitting the file. Salvage may still override encrypted/truncated refusals when Poppler can normalize the PDF.
 Do not assume identical refusal behavior across hosts; compare `fallback.reason` in each host's import report.
 
+**Damaged PDFs:** when Poppler has to rebuild a damaged PDF (a broken cross-reference table, trailer or page tree) before the import can read it, the import still goes ahead, and the end-of-import status line, Import Health and the headless CLI (on stderr) say: "This PDF was damaged and had to be repaired, so parts of the drawing may be missing. Check the result against the PDF, or re-save the PDF from the program that made it." The import report records `extra.pdf_repaired: true` and `extra.pdf_repair_note` and counts it as one warning, the same as the FreeCAD, Blender and LibreCAD importers. An intact PDF, a PDF whose only change was annotation normalization, and a PDF with only an owner password (empty open password) show nothing new.
+
 ---
 
 ## Document Profiling

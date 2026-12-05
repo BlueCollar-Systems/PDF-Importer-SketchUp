@@ -4489,6 +4489,15 @@ module BlueCollarSystems
       lineage
     end
 
+    # K7: Poppler had to rebuild a damaged PDF before import. The drawing is
+    # delivered, but part of it may be missing, so the import report, Import
+    # Health and the end-of-import status line say so. Nothing is recorded
+    # for an intact, annotation-normalized or empty-password PDF.
+    def self.record_pdf_repair!(stats, pdf_repaired)
+      return stats unless pdf_repaired == true && stats.is_a?(Hash)
+      stats.merge!(PdfSalvage.repair_report_fields(true))
+    end
+
     # Audit import (slow self-checks), default off. On: every per-page proof
     # re-reads the whole PDF as before. Off: the PDF is hashed once per
     # import and "it did not change" is trusted from its size and times.
@@ -4976,9 +4985,11 @@ module BlueCollarSystems
       parser = nil
       original_annotation_cache = {}
       begin
-        prepared_path, salvage_note = PdfSalvage.prepare_if_needed(source_path)
+        prepared_path, salvage_note, pdf_repaired =
+          PdfSalvage.prepare_if_needed(source_path)
         ImportRunControl.heartbeat!(:reading_pdf)
         Logger.info('Pipeline', salvage_note) if salvage_note
+        Logger.warn('Pipeline', PdfSalvage::DAMAGED_PDF_WARNING) if pdf_repaired == true
         parser = PDFParser.new(prepared_path)
         parser.parse
         ImportRunControl.heartbeat!(:reading_pdf)
@@ -5036,6 +5047,7 @@ module BlueCollarSystems
           page_opts[:prepared_parser] = parser
           page_opts[:prepared_pdf_path] = prepared_path
           page_opts[:prepared_salvage_note] = salvage_note
+          page_opts[:prepared_pdf_repaired] = pdf_repaired == true
           page_opts[:preserve_prepared_parser] = true
           page_opts[:original_annotation_cache] = original_annotation_cache
           page_opts[:preserve_logger] = true
@@ -5060,6 +5072,8 @@ module BlueCollarSystems
           :continue_on_page_error => opts[:stop_on_page_error] != true
         ).run
         stats = result[:stats] || {}
+        # Said once for the whole PDF, pages resumed from a journal included.
+        record_pdf_repair!(stats, pdf_repaired)
         stats[:requested_pages] = Array(result[:requested_pages]).dup
         stats[:selected_pages] = stats[:requested_pages].dup
         stats[:result_status] = result[:result_status]
@@ -5269,14 +5283,16 @@ module BlueCollarSystems
       # Round 18: encrypted (empty-password) and damaged-xref files are
       # normalized through poppler before the strict internal parser sees
       # them, so "any PDF type" imports instead of failing or degrading.
+      pdf_repaired = false
       salvage_note = nil
       if opts[:prepared_parser]
         parser = opts[:prepared_parser]
         path = opts[:prepared_pdf_path] || path
         salvage_note = opts[:prepared_salvage_note]
+        pdf_repaired = opts[:prepared_pdf_repaired] == true
       else
         begin
-          path, salvage_note = PdfSalvage.prepare_if_needed(path)
+          path, salvage_note, pdf_repaired = PdfSalvage.prepare_if_needed(path)
         rescue PdfSalvage::SalvageError => e
           BatchHostPolicy.handle_salvage_error!(e) do |failure|
             UI.messagebox(failure.message)
@@ -5286,6 +5302,7 @@ module BlueCollarSystems
           Logger.warn("Pipeline", "salvage preflight failed: #{e.message}")
         end
         Logger.info("Pipeline", salvage_note) if salvage_note
+        Logger.warn("Pipeline", PdfSalvage::DAMAGED_PDF_WARNING) if pdf_repaired == true
         parser = PDFParser.new(path)
         parser.parse
       end
@@ -5362,6 +5379,7 @@ module BlueCollarSystems
       record_source_lineage!(
         stats, source_input_path, path, salvage_note, opts
       )
+      record_pdf_repair!(stats, pdf_repaired)
       ImportRunControl.heartbeat!(:reading_pdf)
 
       image_extractor = nil

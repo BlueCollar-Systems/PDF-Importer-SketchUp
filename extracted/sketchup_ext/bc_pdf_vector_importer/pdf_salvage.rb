@@ -9,7 +9,10 @@
 # file, we round-trip it through the bundled pdftocairo (-pdf) which
 # re-emits a clean, decrypted, repaired PDF with the SAME vector content,
 # then import that. Password-protected files (real password) still refuse,
-# but with a clear message instead of a crash.
+# but with a clear message instead of a crash. When the file had to be
+# rebuilt because it was damaged, the import still goes ahead, and the
+# import report, Import Health and the end-of-import status line say parts
+# of the drawing may be missing (DAMAGED_PDF_WARNING).
 #
 # Ruby 2.2 compatible (SketchUp Make 2017).
 
@@ -30,27 +33,39 @@ module BlueCollarSystems
       ANNOTATION_SECONDS_PER_PAGE = 5
       ANNOTATION_MAX_TIMEOUT_S = 1800
 
+      # Shown when Poppler had to rebuild a damaged PDF before it could be
+      # imported. Many rebuilt files are complete, so the import goes ahead
+      # with this warning. Same sentence as the FreeCAD, Blender and LibreCAD
+      # importers (pdfcadcore DAMAGED_PDF_WARNING); keep them identical.
+      DAMAGED_PDF_WARNING = ('This PDF was damaged and had to be repaired, ' \
+        'so parts of the drawing may be missing. Check the result against ' \
+        'the PDF, or re-save the PDF from the program that made it.').freeze
+
       class << self
-        # Returns [path_to_import, note_or_nil]. Never raises for the
-        # "file is fine" path; raises SalvageError only when the file is
-        # genuinely unimportable (e.g. password-protected). Memoized per
-        # (path, mtime, size) so the open gate and the pipeline share one
-        # pdftocairo run.
+        # Returns [path_to_import, note_or_nil, pdf_repaired]. Never raises
+        # for the "file is fine" path; raises SalvageError only when the file
+        # is genuinely unimportable (e.g. password-protected). pdf_repaired is
+        # true only when Poppler rebuilt a damaged file (see damage_reason?);
+        # an untouched file, normalized annotations and a decrypted
+        # empty-password file are false. Memoized per (path, mtime, size) so
+        # the open gate and the pipeline share one pdftocairo run.
         def prepare_if_needed(pdf_path)
           key = memo_key(pdf_path)
           @memo ||= {}
           cached = key ? @memo[key] : nil
           source_sha256 = Digest::SHA256.file(pdf_path).hexdigest
           if valid_cached_result?(cached, source_sha256)
-            return [cached[:path], cached[:note]]
+            return [cached[:path], cached[:note], cached[:repaired] == true]
           end
           @memo.delete(key) if key
           begin
             result = prepare_uncached(pdf_path)
+            result = [result[0], result[1], result[2] == true]
             unless Digest::SHA256.file(pdf_path).hexdigest == source_sha256
               raise SalvageError, 'PDF changed during import preparation.'
             end
             @memo[key] = { :path => result[0], :note => result[1],
+              :repaired => result[2],
               :source_sha256 => source_sha256,
               :normalized_sha256 => Digest::SHA256.file(result[0]).hexdigest } if key
             result
@@ -80,13 +95,14 @@ module BlueCollarSystems
           nil
         end
 
+        # Returns [path_to_import, note_or_nil, pdf_repaired].
         def prepare_uncached(pdf_path)
           reason = needs_salvage_reason(pdf_path)
-          return [pdf_path, nil] unless reason
+          return [pdf_path, nil, false] unless reason
 
           if reason == 'page annotations'
             out = normalize_annotation_appearances(pdf_path)
-            return [out, 'visible annotation appearances normalized as vector page content']
+            return [out, 'visible annotation appearances normalized as vector page content', false]
           end
 
           out = salvage_with_poppler(pdf_path, reason)
@@ -100,7 +116,7 @@ module BlueCollarSystems
               normalized = normalize_annotation_appearances(pdf_path, inventory.page_count)
               note = "recovered PDF with screen-visible annotation appearances (#{reason})"
               log_info("#{File.basename(pdf_path)}: #{note}")
-              return [normalized, note]
+              return [normalized, note, damage_reason?(reason)]
             ensure
               inventory.release if inventory
               cleanup(out)
@@ -115,7 +131,25 @@ module BlueCollarSystems
           end
           # Unrepairable but not encrypted: let the normal pipeline try;
           # its existing failure paths stay authoritative.
-          [pdf_path, nil]
+          [pdf_path, nil, false]
+        end
+
+        # True when the salvage reason means the internal parser could not
+        # read the file's own structure (cross-reference table, trailer or
+        # page tree), so Poppler had to rebuild it. Not damage: 'encrypted'
+        # (an empty open password, which every viewer opens without asking),
+        # 'page annotations', and 'no readable content streams' (a blank
+        # first page in an intact PDF reads that way too).
+        def damage_reason?(reason)
+          text = reason.to_s
+          text.start_with?('parse failed') || text == 'zero pages'
+        end
+
+        # Import stats / report fields for a PDF that salvage had to repair
+        # ({} otherwise). Same keys as the Python importers' report.
+        def repair_report_fields(pdf_repaired)
+          return {} unless pdf_repaired == true
+          { :pdf_repaired => true, :pdf_repair_note => DAMAGED_PDF_WARNING }
         end
 
         # Cheap trailer sniff; false positives only cost a salvage attempt.
