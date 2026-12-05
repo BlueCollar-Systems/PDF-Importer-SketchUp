@@ -575,10 +575,25 @@ module BlueCollarSystems
           parts[0] == 'Library' || parts[0, 2] == %w[share poppler]
         end
 
+        def warn_legacy_bin_present_once(root)
+          @warned_legacy_bin_roots ||= {}
+          return if @warned_legacy_bin_roots[root]
+          @warned_legacy_bin_roots[root] = true
+          safe_warn('DependencyResolver',
+            'ignoring leftover legacy bin/ directory from an older install; ' \
+            'bundled helpers run only from verified Library/bin')
+        end
+
         def runtime_tree_inventory(root)
+          # SketchUp's Extension Manager extracts an upgraded RBZ over the
+          # existing extension folder without removing older directories.
+          # Pre-Library/bin installs leave a sibling bin/ directory behind;
+          # DependencyResolver never executes or searches it, while build-time
+          # gates (build_release.py, build_poppler_runtime_manifest.py) still
+          # forbid shipping bin/ in any RBZ.
           legacy = File.join(root, 'bin')
           if File.exist?(legacy) || File.symlink?(legacy)
-            raise 'legacy direct bin payload is present'
+            warn_legacy_bin_present_once(root)
           end
 
           files = {}
