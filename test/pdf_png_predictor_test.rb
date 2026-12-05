@@ -44,4 +44,27 @@ class PdfPngPredictorTest < Minitest::Test
     assert_raises(ArgumentError) { parser.apply_png_predictor([5,1,2].pack('C*'),2) }
     assert_raises(ArgumentError) { parser.apply_png_predictor('',0) }
   end
+
+  def test_tiff_predictor_2_undoes_horizontal_differencing
+    parser = PARSER.new('unused.pdf')
+    # Gray, two rows of three samples: 10 12 11 / 200 255 0 stored as deltas.
+    assert_equal [10,12,11,200,255,0].pack('C*'),
+                 parser.apply_tiff_predictor([10,2,255,200,55,1].pack('C*'),3,1,8)
+    # RGB: the left neighbour is the same component one pixel back.
+    assert_equal RGB, parser.apply_tiff_predictor([10,20,30,30,30,30,15,30,45,60,60,60].pack('C*'),2,3,8)
+    # 16-bit samples carry across the byte boundary.
+    assert_equal [0x01,0xFF,0x02,0x00].pack('C*'),
+                 parser.apply_tiff_predictor([0x01,0xFF,0x00,0x01].pack('C*'),2,1,16)
+    # Other sample sizes are returned unchanged, as before.
+    assert_equal [1,2].pack('C*'), parser.apply_tiff_predictor([1,2].pack('C*'),16,1,1)
+    assert_raises(ArgumentError) { parser.apply_tiff_predictor([1,2,3].pack('C*'),2,1,8) }
+  end
+
+  def test_stream_decoder_applies_tiff_predictor_2
+    parser = PARSER.new('unused.pdf')
+    bytes = Zlib::Deflate.deflate([255,0,0,0,128,128,0,0].pack('C*'))
+    raw = "1 0 obj\n<< /Length #{bytes.bytesize} /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 1 /Columns 4 /BitsPerComponent 8 >> >>\nstream\n".force_encoding(Encoding::BINARY) + bytes + "\nendstream\nendobj".force_encoding(Encoding::BINARY)
+    parser.stub(:get_raw_object, raw) { assert_equal [255,255,255,255,128,0,0,0].pack('C*'), parser.get_stream_data(1) }
+  end
+
 end

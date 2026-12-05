@@ -14,6 +14,7 @@ require 'digest'
 require_relative 'content_stream_parser'
 require_relative 'png_cropper'
 require_relative 'inline_image_composite'
+require_relative 'command_runner'
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -28,6 +29,10 @@ module BlueCollarSystems
       }.freeze
       MAX_FORM_DEPTH = 12
       MAX_IMAGE_PIXELS = 25_000_000
+      # Encoded image filters whose pixels the bundled Ghostscript decodes so
+      # a PDF soft mask can be applied (masked JPEG review stamps, logos).
+      MASKED_DECODE_FILTERS = { '.jpg' => '/DCTDecode', '.jp2' => '/JPXDecode' }.freeze
+      MASKED_DECODE_SPACES = { '/DeviceGray' => 1, '/DeviceRGB' => 3, '/DeviceCMYK' => 4 }.freeze
 
       ImageAsset = Struct.new(
         :page_number,
@@ -63,6 +68,9 @@ module BlueCollarSystems
 
       attr_reader :assets, :inline_image_count,
                   :inline_image_composites, :inline_image_omissions
+      # Test hook and override: the Ghostscript executable used to decode
+      # masked encoded images. nil means resolve the bundled one when needed.
+      attr_writer :ghostscript_executable
 
       def initialize(pdf_parser, output_dir = nil)
         @pdf = pdf_parser
@@ -75,6 +83,7 @@ module BlueCollarSystems
         @inline_image_omissions = []
         @capture_inline_images = false
         @soft_mask_cache = {}
+        @masked_encoded_pending = []
         @color_space_cache = {}
       end
 
@@ -87,6 +96,7 @@ module BlueCollarSystems
         @inline_image_omissions = []
         @capture_inline_images = write_files && !output_dir.nil?
         @soft_mask_cache.clear
+        @masked_encoded_pending = []
 
         raw = @pdf.page_data(page_num)
         return [] unless raw
@@ -104,6 +114,7 @@ module BlueCollarSystems
           0,
           original_page_clip_state(page_num, raw, streams)
         )
+        composite_masked_encoded_images! unless @masked_encoded_pending.empty?
         composite_inline_images!(page_num, output_dir) if @capture_inline_images
         @assets
       end
@@ -724,7 +735,7 @@ module BlueCollarSystems
         )
 
         if write_files && output_dir
-          write_asset_files(asset, data, output_dir, data_info[:extension])
+          write_asset_files(asset, data, output_dir, data_info[:extension], dict)
         end
 
         @assets << asset
@@ -732,7 +743,7 @@ module BlueCollarSystems
         Logger.warn('EmbeddedImages', "image #{name} extraction failed: #{e.message}")
       end
 
-      def write_asset_files(asset, data, output_dir, extension)
+      def write_asset_files(asset, data, output_dir, extension, dict = nil)
         FileUtils.mkdir_p(output_dir)
         base = "page_%03d_image_%03d_%s_obj_%s" % [
           asset.page_number.to_i,
@@ -744,10 +755,25 @@ module BlueCollarSystems
         File.open(image_path, 'wb') { |f| f.write(data) }
 
         if asset.soft_mask_obj_num && extension != '.raw'
-          mark_unplaceable(
-            asset,
-            "encoded #{extension} image soft mask cannot be safely composited"
-          )
+          reason = "encoded #{extension} image soft mask cannot be safely composited"
+          plan = if MASKED_DECODE_FILTERS.key?(extension) && masked_decode_executable
+                   masked_decode_image_dict(asset, extension, dict, data.bytesize)
+                 end
+          if plan && plan[:dict]
+            # Decoded with the bundled Ghostscript once the page walk is done,
+            # then masked here exactly like a raw image (see
+            # composite_masked_encoded_images!). Unplaceable until then.
+            asset.placement_error = reason
+            @masked_encoded_pending << {
+              :asset => asset, :data => data, :extension => extension,
+              :image_dict => plan[:dict], :space => plan[:space],
+              :output_dir => output_dir, :base => base
+            }
+          elsif plan
+            mark_unplaceable(asset, "#{reason}: #{plan[:error]}")
+          else
+            mark_unplaceable(asset, reason)
+          end
         elsif extension == '.raw' && asset.width > 0 && asset.height > 0
           pixels = asset.width.to_i * asset.height.to_i
           unless safe_conversion_size?(pixels)
@@ -826,11 +852,276 @@ module BlueCollarSystems
 
         asset.file_path = image_path
 
-        meta_path = File.join(output_dir, base + '.json')
-        File.open(meta_path, 'w') do |f|
+        asset.metadata_path = File.join(output_dir, base + '.json')
+        write_asset_metadata(asset)
+      end
+
+      def write_asset_metadata(asset)
+        File.open(asset.metadata_path, 'w') do |f|
           f.write(JSON.pretty_generate(metadata_for(asset)) + "\n")
         end
-        asset.metadata_path = meta_path
+      end
+
+      def masked_decode_executable
+        return @masked_decode_executable if @masked_decode_executable_resolved
+        @masked_decode_executable_resolved = true
+        exe = @ghostscript_executable
+        if exe.nil? && defined?(DependencyResolver) &&
+           DependencyResolver.respond_to?(:find_ghostscript)
+          exe = begin
+            DependencyResolver.find_ghostscript
+          rescue StandardError
+            nil
+          end
+        end
+        @masked_decode_executable = exe && File.file?(exe.to_s) ? exe.to_s : nil
+      end
+
+      # Image dictionary for the one-image decode page, or { :error => why }.
+      def masked_decode_image_dict(asset, extension, dict, length)
+        width = asset.width.to_i
+        height = asset.height.to_i
+        return { :error => 'image has no positive dimensions' } unless width > 0 && height > 0
+        unless safe_conversion_size?(width * height)
+          return { :error => "image conversion exceeds the #{MAX_IMAGE_PIXELS}-pixel safety limit" }
+        end
+        space = masked_decode_color_space(asset.color_space)
+        return space if space.is_a?(Hash)
+        parts = ['/Type /XObject', '/Subtype /Image', "/Width #{width}", "/Height #{height}",
+                 "/Filter #{MASKED_DECODE_FILTERS[extension]}", "/Length #{length}"]
+        if space
+          parts << "/ColorSpace #{space}"
+          if extension == '.jpg'
+            bits = asset.bits_per_component.to_i
+            parts << "/BitsPerComponent #{bits > 0 ? bits : 8}"
+          end
+        elsif extension == '.jpg'
+          return { :error => 'JPEG image declares no colour space' }
+        end
+        decode = dict ? parse_array_nums(resolve_value(dict['/Decode'])) : []
+        unless decode.empty?
+          unless space && decode.length == 2 * MASKED_DECODE_SPACES[space]
+            return { :error => 'image /Decode array does not match its colour space' }
+          end
+          parts << "/Decode [#{decode.map { |value| pdf_number(value) }.join(' ')}]"
+        end
+        transform = jpeg_color_transform(asset.decode_parms)
+        parts << "/DecodeParms << /ColorTransform #{transform} >>" if transform
+        { :dict => "<< #{parts.join(' ')} >>", :space => space }
+      end
+
+      # Device colour space Ghostscript should decode into, nil when the image
+      # declares none (allowed for JPEG 2000), or { :error => why }.
+      def masked_decode_color_space(value)
+        resolved = normalize_pdf_value(resolve_value(value))
+        resolved = resolved.first if resolved.is_a?(Array) && resolved.length == 1
+        if resolved.is_a?(String)
+          return nil if resolved.empty?
+          return resolved if MASKED_DECODE_SPACES.key?(resolved)
+        elsif resolved.is_a?(Array)
+          case resolved[0].to_s
+          when '/ICCBased'
+            stream = to_dict(resolve_value(resolved[1]))
+            components = stream ? int_value(stream['/N']) : 0
+            space = MASKED_DECODE_SPACES.key(components)
+            return space if space
+          when '/CalRGB' then return '/DeviceRGB'
+          when '/CalGray' then return '/DeviceGray'
+          end
+        end
+        { :error => "colour space #{resolved.inspect[0, 60]} is not supported for soft-mask compositing" }
+      end
+
+      def resolve_value(value)
+        @pdf.resolve_object(value)
+      rescue StandardError
+        value
+      end
+
+      def jpeg_color_transform(decode_parms)
+        candidates = decode_parms.is_a?(Array) ? decode_parms : [decode_parms]
+        candidates.each do |parms|
+          next unless parms.is_a?(Hash) && parms.key?('/ColorTransform')
+          value = parms['/ColorTransform'].to_s.to_i
+          return value if [0, 1].include?(value)
+        end
+        nil
+      end
+
+      def pdf_number(value)
+        number = value.to_f
+        return number.to_i.to_s if number == number.round
+        format('%.6f', number).sub(/0+\z/, '')
+      end
+
+      # One Ghostscript run per page decodes every pending masked encoded
+      # image into exact RGB samples (a one-image page per picture at 72 dpi,
+      # so one image sample is one output pixel). The soft mask, its /Decode
+      # array and /Matte are then applied here, the same way as for a raw
+      # image, and the result is written as an RGBA PNG. Any failure leaves
+      # that picture unplaceable with the reason, as before; the page goes on.
+      def composite_masked_encoded_images!
+        pending = @masked_encoded_pending
+        @masked_encoded_pending = []
+        decoded = nil
+        failure = nil
+        begin
+          decoded = decode_masked_encoded(pending)
+        rescue StandardError => e
+          failure = e.message
+        end
+        pending.each_with_index do |entry, index|
+          asset = entry[:asset]
+          begin
+            raise ArgumentError, failure if failure
+            finish_masked_encoded(entry, decoded[index])
+          rescue StandardError => e
+            mark_unplaceable(
+              asset,
+              "encoded #{entry[:extension]} image soft mask could not be composited: #{e.message}"
+            )
+          end
+          write_asset_metadata(asset) if asset.metadata_path
+        end
+      end
+
+      def decode_masked_encoded(pending)
+        exe = masked_decode_executable
+        raise ArgumentError, 'the bundled Ghostscript helper is unavailable' unless exe
+        # SafeTemp, never a profile-derived temp path (see poppler_output_path_alphabet_test).
+        dir = SafeTemp.mktmpdir('bcs-masked-image-')
+        begin
+          pdf_path = File.join(dir, 'images.pdf')
+          write_masked_decode_pdf(pdf_path, pending)
+          pixels = pending.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
+          # A damaged JPEG is only a warning to Ghostscript, which then paints
+          # a blank picture and exits 0; treat warnings as failures.
+          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dPDFSTOPONWARNING',
+                  '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'image_%04d.ppm'),
+                  '-f', pdf_path]
+          opts = { :timeout_s => [30.0 + pixels / 200_000.0, 300.0].min, :context => 'MaskedImageDecode' }
+          if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
+            opts[:env] = ItemRasterPageRenderer.environment(exe)
+          end
+          run = CommandRunner.run(args, opts)
+          unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
+            detail = [run[:stderr], run[:stdout]].map(&:to_s).join("\n").each_line.find do |line|
+              line =~ /error/i
+            end.to_s.strip[0, 200]
+            detail = 'timed out' if run[:timed_out]
+            message = "Ghostscript image decode failed (exit #{run[:exitstatus].inspect})"
+            message += ": #{detail}" unless detail.empty?
+            raise ArgumentError, message
+          end
+          pending.each_with_index.map do |entry, index|
+            read_ppm_rgb(File.join(dir, format('image_%04d.ppm', index + 1)),
+                         entry[:asset].width.to_i, entry[:asset].height.to_i)
+          end
+        ensure
+          FileUtils.rm_rf(dir)
+        end
+      end
+
+      def write_masked_decode_pdf(path, pending)
+        bodies = ['<< /Type /Catalog /Pages 2 0 R >>']
+        kids = pending.each_index.map { |index| "#{3 + index * 3} 0 R" }
+        bodies << "<< /Type /Pages /Kids [#{kids.join(' ')}] /Count #{pending.length} >>"
+        pending.each_with_index do |entry, index|
+          width = entry[:asset].width.to_i
+          height = entry[:asset].height.to_i
+          page = 3 + index * 3
+          content = "q #{width} 0 0 #{height} 0 0 cm /Im0 Do Q"
+          bodies << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 #{width} #{height}] " \
+                    "/Resources << /XObject << /Im0 #{page + 2} 0 R >> >> /Contents #{page + 1} 0 R >>"
+          bodies << ["<< /Length #{content.bytesize} >>", content]
+          bodies << [entry[:image_dict], entry[:data]]
+        end
+        File.open(path, 'wb') do |file|
+          file.write("%PDF-1.5\n%")
+          file.write([0xE2, 0xE3, 0xCF, 0xD3].pack('C*'))
+          file.write("\n")
+          offsets = []
+          bodies.each_with_index do |body, index|
+            offsets << file.pos
+            file.write("#{index + 1} 0 obj\n")
+            if body.is_a?(Array)
+              file.write(body[0])
+              file.write("\nstream\n")
+              file.write(body[1])
+              file.write("\nendstream\nendobj\n")
+            else
+              file.write(body)
+              file.write("\nendobj\n")
+            end
+          end
+          xref = file.pos
+          file.write("xref\n0 #{bodies.length + 1}\n0000000000 65535 f \n")
+          offsets.each { |offset| file.write(format("%010d 00000 n \n", offset)) }
+          file.write("trailer\n<< /Size #{bodies.length + 1} /Root 1 0 R >>\nstartxref\n#{xref}\n%%EOF\n")
+        end
+      end
+
+      # Binary PPM (P6) from Ghostscript: exact width x height RGB samples.
+      def read_ppm_rgb(path, width, height)
+        raise ArgumentError, 'Ghostscript wrote no decoded image' unless File.file?(path)
+        data = File.binread(path)
+        tokens = []
+        position = 0
+        while tokens.length < 4 && position < data.bytesize
+          byte = data.getbyte(position)
+          if byte == 35 # '#': comment to end of line
+            position += 1 while position < data.bytesize && data.getbyte(position) != 10
+          elsif [9, 10, 13, 32].include?(byte)
+            position += 1
+          else
+            start = position
+            position += 1 while position < data.bytesize && ![9, 10, 13, 32, 35].include?(data.getbyte(position))
+            tokens << data.byteslice(start, position - start)
+          end
+        end
+        position += 1 # the single whitespace byte after the maximum value
+        unless tokens == ['P6', width.to_s, height.to_s, '255']
+          raise ArgumentError, "decoded image header #{tokens.join(' ')} does not match #{width}x#{height} 8-bit RGB"
+        end
+        samples = data.byteslice(position, width * height * 3)
+        unless samples && samples.bytesize == width * height * 3
+          raise ArgumentError, 'decoded image is shorter than its dimensions'
+        end
+        samples
+      end
+
+      def finish_masked_encoded(entry, rgb)
+        asset = entry[:asset]
+        pixels = asset.width.to_i * asset.height.to_i
+        mask = soft_mask_bytes(asset, pixels)
+        raise ArgumentError, 'declared PDF soft mask could not be decoded safely' unless mask
+        asset.fully_transparent = fully_transparent_mask?(mask)
+        converted, channels = convert_raw_pixels(
+          rgb, pixels, 3, mask, '/DeviceRGB', soft_mask_matte(asset, entry[:space])
+        )
+        png_path = File.join(entry[:output_dir], entry[:base] + '.png')
+        temporary_path = File.join(entry[:output_dir], entry[:base] + '.converted')
+        begin
+          File.open(temporary_path, 'wb') { |f| f.write(converted) }
+          PngCropper.raw_to_png!(temporary_path, asset.width, asset.height, channels, png_path)
+        ensure
+          delete_file(temporary_path)
+        end
+        asset.file_path = png_path
+        asset.placement_error = nil
+        true
+      end
+
+      # /Matte in device RGB 0..255, only where the decoded samples are in
+      # the matte's own colour space (DeviceRGB, or DeviceGray replicated).
+      def soft_mask_matte(asset, space)
+        return nil unless ['/DeviceRGB', '/DeviceGray'].include?(space)
+        mask_dict = to_dict(resolve_value("#{asset.soft_mask_obj_num} 0 R"))
+        return nil unless mask_dict && mask_dict['/Matte']
+        values = parse_array_nums(resolve_value(mask_dict['/Matte']))
+        values *= 3 if values.length == 1 && space == '/DeviceGray'
+        return nil unless values.length == 3 && values.all? { |value| value >= 0.0 && value <= 1.0 }
+        values.map { |value| (value * 255.0).round }
       end
 
       def safe_conversion_size?(pixels)
@@ -843,7 +1134,7 @@ module BlueCollarSystems
         nil
       end
 
-      def convert_raw_pixels(data, pixels, channels, mask, color_space)
+      def convert_raw_pixels(data, pixels, channels, mask, color_space, matte = nil)
         color_info = color_space_info(color_space)
         validate_color_info!(color_info)
         requires_color_conversion =
@@ -870,11 +1161,25 @@ module BlueCollarSystems
               intrinsic_alpha(data, source, channels, color_info) *
               mask.getbyte(pixel) + 127
             ) / 255
+            if matte && alpha > 0 && alpha < 255
+              output.setbyte(target, unmatte(red, matte[0], alpha))
+              output.setbyte(target + 1, unmatte(green, matte[1], alpha))
+              output.setbyte(target + 2, unmatte(blue, matte[2], alpha))
+            end
             output.setbyte(target + 3, alpha)
           end
           pixel += 1
         end
         [output, output_channels]
+      end
+
+      # PDF soft mask /Matte: the colour samples were pre-blended with the
+      # matte colour, c' = m + a(c - m). Undo it: c = m + (c' - m) / a.
+      def unmatte(value, matte, alpha)
+        restored = (matte + ((value - matte) * 255.0 / alpha)).round
+        return 0 if restored < 0
+        return 255 if restored > 255
+        restored
       end
 
       def binary_zero_string(length)

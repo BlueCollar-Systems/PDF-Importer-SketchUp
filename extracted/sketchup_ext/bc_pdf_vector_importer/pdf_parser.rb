@@ -968,6 +968,8 @@ module BlueCollarSystems
             bpc = dict_part =~ /\/BitsPerComponent\s+(\d+)/ ? $1.to_i : 8
             if predictor >= 10
               decoded = apply_png_predictor(decoded, columns, colors, bpc)
+            elsif predictor == 2
+              decoded = apply_tiff_predictor(decoded, columns, colors, bpc)
             end
           end
 
@@ -1252,6 +1254,45 @@ module BlueCollarSystems
           end
           out << current_row.pack('C*')
           prev_row = current_row
+        end
+        out
+      end
+
+      # TIFF Predictor 2 (horizontal differencing): each sample is stored as
+      # the difference from the same colour component one pixel to its left,
+      # with no per-row filter byte. 8- and 16-bit samples are undone here;
+      # other sample sizes are returned unchanged, as before.
+      def apply_tiff_predictor(data, columns, colors = 1, bits = 8)
+        return data unless [8, 16].include?(bits)
+        unless columns > 0 && colors > 0
+          raise ArgumentError, 'invalid TIFF predictor sample dimensions'
+        end
+        sample_bytes = bits / 8
+        row_bytes = columns * colors * sample_bytes
+        unless data.bytesize % row_bytes == 0
+          raise ArgumentError, 'TIFF predictor stream ends inside a row'
+        end
+        out = data.dup.force_encoding('BINARY')
+        (out.bytesize / row_bytes).times do |r|
+          offset = r * row_bytes
+          if sample_bytes == 1
+            index = colors
+            while index < row_bytes
+              out.setbyte(offset + index,
+                          (out.getbyte(offset + index) + out.getbyte(offset + index - colors)) & 0xFF)
+              index += 1
+            end
+          else
+            step = colors * 2
+            index = step
+            while index < row_bytes
+              left = (out.getbyte(offset + index - step) << 8) | out.getbyte(offset + index - step + 1)
+              value = (((out.getbyte(offset + index) << 8) | out.getbyte(offset + index + 1)) + left) & 0xFFFF
+              out.setbyte(offset + index, value >> 8)
+              out.setbyte(offset + index + 1, value & 0xFF)
+              index += 2
+            end
+          end
         end
         out
       end
