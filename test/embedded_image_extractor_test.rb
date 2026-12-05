@@ -1012,7 +1012,7 @@ class EmbeddedImageExtractorTest < Minitest::Test
     File.binread(raw).bytes.each_slice(4).to_a
   end
 
-  # Design: Codex (a61e131), adapted to the Ghostscript decode.
+  # Design: Codex (a61e131, 82d5d23), adapted to the Ghostscript decode.
   def test_masked_picture_display_copy_keeps_only_pixels_the_page_shows
     Dir.mktmpdir('su_display_copy_') do |dir|
       asset = extract_display_stamp(display_stamp_pdf(dir, 'fictional-stamp.pdf'), dir)
@@ -1038,9 +1038,25 @@ class EmbeddedImageExtractorTest < Minitest::Test
     end
   end
 
+  def test_masked_picture_display_copy_respects_the_page_clip
+    Dir.mktmpdir('su_display_clip_') do |dir|
+      asset = extract_display_stamp(display_stamp_pdf(dir, 'fictional-clip.pdf', '0 0 7 8'), dir)
+      assert_nil asset.placement_error
+      assert_equal 47 - 8, asset.opaque_display[:verified_opaque_pixels]
+      assert_equal 0, display_rgba(asset, dir)[4 * 8 + 7][3], 'apply the implicit original page clip'
+    end
+  end
+
   def test_masked_picture_without_a_page_comparison_keeps_the_picture_and_says_why
     Dir.mktmpdir('su_display_refused_') do |dir|
       parser = display_stamp_pdf(dir, 'fictional-annotated.pdf')
+      parser.stub(:page_has_annotation_appearances?, true) do
+        annotated = extract_display_stamp(parser, dir)
+        assert_nil annotated.placement_error
+        assert BlueCollarSystems::PDFVectorImporter::EmbeddedImageExtractor.placeable_sketchup_image?(annotated)
+        assert_nil annotated.opaque_display
+        assert_match(/separate page annotations/, annotated.appearance_warning)
+      end
       parser.stub(:write_image_display_check_copy, proc { |*| raise 'fictional copy failure' }) do
         failed = extract_display_stamp(parser, dir)
         assert_nil failed.placement_error

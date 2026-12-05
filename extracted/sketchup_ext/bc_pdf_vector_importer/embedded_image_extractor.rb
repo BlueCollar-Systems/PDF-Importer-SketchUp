@@ -997,13 +997,13 @@ module BlueCollarSystems
       # it. For each masked picture, keep a copy of only the pixels the
       # original page really shows from it: fully opaque in the picture and
       # rendered identically on a page holding the picture alone and on the
-      # whole original page mapped onto the picture's own pixel grid (see
-      # PDFParser#write_image_display_check_copy). Partly
+      # whole original page mapped onto the picture's own pixel grid (page
+      # clip applied; see PDFParser#write_image_display_check_copy). Partly
       # transparent pixels and anything painted later stay transparent, so
       # later text and lines stay visible. main.rb places the copy just above
       # overlapping native geometry. Any failure only leaves the picture as it
       # was, with the reason in appearance_warning; the page goes on.
-      # Design: Codex (a61e131), adapted to this Ghostscript decode.
+      # Design: Codex (a61e131, 82d5d23), adapted to this Ghostscript decode.
       def build_opaque_displays!(finished)
         entries = Array(finished).reject { |entry| entry[:asset].fully_transparent || !entry[:rgba] }
         return if entries.empty?

@@ -258,11 +258,14 @@ module BlueCollarSystems
       # EmbeddedImageExtractor#build_opaque_displays! (design: Codex). For
       # each picture an incremental update appends two pages on the picture's
       # own pixel grid (1 pt = 1 sample): the picture alone, then the whole
-      # original page mapped onto that grid. Both pages paint the original
-      # image object with its own soft mask and colour space, so a pixel
-      # renders the same on both only where nothing else on the page changes
-      # it. The grid is set before the original content runs and outside any
-      # q, so an unbalanced Q in that content cannot remove it. Original
+      # original page mapped onto that grid and clipped by the page's
+      # MediaBox and CropBox, which a viewer always applies. Both pages paint
+      # the original image object with its own soft mask and colour space,
+      # so a pixel renders the same on both only where nothing else on the
+      # page changes it. The grid and the clip are set before the original
+      # content runs and outside any q, so an unbalanced Q in that content
+      # cannot remove them. Annotation appearances are painted after
+      # /Contents, in their own order, so those pages are refused. Original
       # objects and streams stay byte-for-byte intact.
       def write_image_display_check_copy(destination, checks)
         raise 'display check copy cannot replace the source' if File.expand_path(destination) == File.expand_path(@filepath)
@@ -291,6 +294,7 @@ module BlueCollarSystems
           raise 'invalid page-to-pixel matrix' unless matrix.is_a?(Array) && matrix.length == 6 &&
             matrix.all? { |n| n.is_a?(Numeric) && n.to_f.finite? }
           raise 'display check page is out of range' unless page_number.is_a?(Integer) && (1..@page_count).include?(page_number)
+          raise 'separate page annotations require their own display order' if page_has_annotation_appearances?(page_number)
           page_dict = to_dict(resolve_object(@pages[page_number - 1]))
           raise 'display check page dictionary is unavailable' unless page_dict
           box = ['0', '0', width.to_s, height.to_s]
@@ -298,6 +302,16 @@ module BlueCollarSystems
           kids << add.call({ '/Type' => '/Page', '/Parent' => tree, '/MediaBox' => box,
                              '/Resources' => { '/XObject' => { '/BCImg' => image_ref } }, '/Contents' => alone })
           setup = display_check_numbers(matrix) + " cm\n"
+          ['/MediaBox', '/CropBox'].each do |key|
+            value = find_inherited(page_dict, key)
+            next unless value
+            bounds = parse_array_nums(resolve_object(value))
+            raise 'invalid source page clip' unless bounds.length == 4 && bounds.all? { |n| n.finite? }
+            x0, x1 = [bounds[0], bounds[2]].minmax
+            y0, y1 = [bounds[1], bounds[3]].minmax
+            raise 'invalid source page clip' unless x0 < x1 && y0 < y1
+            setup << display_check_numbers([x0, y0, x1 - x0, y1 - y0]) << " re W n\n"
+          end
           page = { '/Type' => '/Page', '/Parent' => tree, '/MediaBox' => box,
                    '/Contents' => [add.call(stream.call(setup))] + page_content_references(page_dict['/Contents']) }
           resources = find_inherited(page_dict, '/Resources')
