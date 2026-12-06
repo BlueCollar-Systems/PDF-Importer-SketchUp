@@ -39,14 +39,19 @@ module BlueCollarSystems
     module PdfSalvage
       # Raised only when the file cannot be imported at all; message is
       # user-readable and reported without a backtrace.
-      class SalvageError < StandardError; end
+      class SalvageError < StandardError
+        # K9: true when the strict Ghostscript screen pass ran and refused
+        # the file (an error, a warning, or pages it could not keep). A
+        # damaged file is then repaired instead (repair_after_strict_refusal).
+        # A missing helper, a time limit or a source that changed is never a
+        # strict refusal and is never retried. A flag, not a subclass, so
+        # every caller still receives exactly SalvageError.
+        attr_writer :strict_refusal
 
-      # K9: the strict Ghostscript screen pass ran and refused the file (an
-      # error, a warning, or pages it could not keep). A damaged file is then
-      # repaired instead (repair_after_strict_refusal). A missing helper, a
-      # time limit or a source that changed is a plain SalvageError and is
-      # never retried.
-      class StrictNormalizationRefused < SalvageError; end
+        def strict_refusal?
+          @strict_refusal == true
+        end
+      end
 
       # Content-stream operators that put ink on the page. A repaired file
       # whose pages have none of these delivered nothing (Ghostscript writes
@@ -144,8 +149,8 @@ module BlueCollarSystems
               begin
                 normalized = normalize_annotation_appearances(pdf_path, page_count)
                 note = "recovered PDF with screen-visible annotation appearances (#{reason})"
-              rescue StrictNormalizationRefused => refusal
-                raise unless damage_reason?(reason)
+              rescue SalvageError => refusal
+                raise unless refusal.strict_refusal? && damage_reason?(reason)
                 normalized, note = repair_after_strict_refusal(pdf_path, out, page_count, reason, refusal)
                 keep_recovery = (normalized == out)
               end
@@ -366,10 +371,11 @@ module BlueCollarSystems
             if repair
               raise SalvageError, 'repair failed (' + detail + ').'
             end
-            # A time limit is not a refusal of the file: never retried.
-            error_class = run && run[:timed_out] ? SalvageError : StrictNormalizationRefused
-            raise error_class, 'Could not preserve visible PDF annotations: vector normalization failed (' +
+            message = 'Could not preserve visible PDF annotations: vector normalization failed (' +
               detail + '). No incomplete import was created.'
+            # A time limit is not a refusal of the file: never retried.
+            raise SalvageError, message if run && run[:timed_out]
+            raise strict_refusal(message)
           end
           unless run[:stderr].to_s.strip.empty? && run[:stdout].to_s.strip.empty?
             if repair
@@ -377,8 +383,8 @@ module BlueCollarSystems
               # %PDF-") are expected here; keep them in the import log.
               log_repair_notes(run)
             else
-              raise StrictNormalizationRefused, 'Annotation normalization reported a PDF/font warning; repair the reported source or helper problem before importing. ' +
-                (run[:stderr].to_s + ' ' + run[:stdout].to_s).strip[0,600]
+              raise strict_refusal('Annotation normalization reported a PDF/font warning; repair the reported source or helper problem before importing. ' +
+                (run[:stderr].to_s + ' ' + run[:stdout].to_s).strip[0,600])
             end
           end
           raise SalvageError, 'PDF changed during annotation normalization.' unless Digest::SHA256.file(pdf_path).hexdigest == before
@@ -393,9 +399,9 @@ module BlueCollarSystems
               raise SalvageError, 'repair kept ' + check.page_count.to_s + ' of ' + count.to_s + ' pages' +
                 (remaining.empty? ? '' : ' and left annotations on pages ' + remaining.join(',')) + '.'
             end
-            raise StrictNormalizationRefused, 'Annotation normalization did not preserve every page as complete page content ' +
+            raise strict_refusal('Annotation normalization did not preserve every page as complete page content ' +
               '(expected ' + count.to_s + ' pages, found ' + check.page_count.to_s +
-              '; remaining annotation pages: ' + remaining.join(',') + ').'
+              '; remaining annotation pages: ' + remaining.join(',') + ').')
           end
           if repair
             problem = drawing_problem(out, count)
@@ -444,6 +450,13 @@ module BlueCollarSystems
           nil
         rescue StandardError
           nil
+        end
+
+        # K9: a SalvageError marked as a strict Ghostscript refusal.
+        def strict_refusal(message)
+          error = SalvageError.new(message)
+          error.strict_refusal = true
+          error
         end
 
         # K9: what Ghostscript said while repairing a damaged file, line by

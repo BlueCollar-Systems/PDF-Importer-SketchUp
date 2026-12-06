@@ -258,7 +258,8 @@ class PdfSalvageGhostscriptRepairTest < Minitest::Test
           PS.stub(:salvage_with_poppler, copy) do
             with_ghostscript(fake_ghostscript(calls, STRICT_REFUSAL, :ok => true, :pdf => copy)) do
               error = assert_raises(PS::SalvageError) { PS.prepare_if_needed(source) }
-              assert_kind_of PS::StrictNormalizationRefused, error
+              assert_equal PS::SalvageError, error.class, 'callers still receive exactly SalvageError'
+              assert error.strict_refusal?
               assert_match(/Could not preserve visible PDF annotations/, error.message)
             end
           end
@@ -289,7 +290,7 @@ class PdfSalvageGhostscriptRepairTest < Minitest::Test
       PS.stub(:salvage_with_poppler, copy) do
         with_ghostscript(fake_ghostscript(calls, { :ok => false, :timed_out => true }, :ok => true, :pdf => copy)) do
           error = assert_raises(PS::SalvageError) { PS.prepare_if_needed(source) }
-          refute_kind_of PS::StrictNormalizationRefused, error
+          refute error.strict_refusal?, 'a time limit is not a refusal of the file'
           assert_match(/time limit/, error.message)
         end
       end
