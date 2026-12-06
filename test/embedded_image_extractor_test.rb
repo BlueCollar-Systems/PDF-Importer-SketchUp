@@ -1012,6 +1012,36 @@ class EmbeddedImageExtractorTest < Minitest::Test
     File.binread(raw).bytes.each_slice(4).to_a
   end
 
+  def test_source_pattern_over_a_masked_picture_survives_the_display_comparison
+    stream = SyntheticPdfBuilder.method(:stream_object)
+    image = stream.call('/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB ' \
+      '/BitsPerComponent 8 /Filter /DCTDecode /SMask 6 0 R', DISPLAY_JPEG)
+    mask = stream.call('/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray ' \
+      '/BitsPerComponent 8', (DISPLAY_MASK_ROW * 8).pack('C*'))
+    mark = stream.call('/Type /XObject /Subtype /Form /BBox [3 3 6 6] /Resources << /Pattern << /Shade 8 0 R >> >>',
+                       '/Pattern cs /Shade scn 3 3 m 6 3 l 6 6 l 3 5 l h f')
+    shade = '<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB ' \
+      '/Coords [3 3 6 3] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] ' \
+      '/C0 [0 1 0] /C1 [0 1 0] /N 1 >> >> >>'
+    page = 'q 8 0 0 8 0 0 cm /Pic Do Q /Mark Do 0 0 1 rg 3 3 1 1 re f'
+    Dir.mktmpdir do |dir|
+      path = SyntheticPdfBuilder.write_pages(File.join(dir, 'pattern.pdf'), [page],
+        [image, mask, mark, shade], '/Pic 5 0 R /Mark 7 0 R')
+      parser = BlueCollarSystems::PDFVectorImporter::PDFParser.new(path)
+      parser.parse
+      asset = extract_display_stamp(parser, dir)
+      assert_nil asset.appearance_warning
+      pixels = display_rgba(asset, dir)
+      assert_equal [0, 255, 0, 255], pixels[3 * 8 + 4]
+      edge = pixels[2 * 8 + 4]
+      assert_equal 255, edge[3], 'a covered pattern boundary remains opaque'
+      assert_operator edge[1], :>, 4
+      assert_operator edge[1], :<, 251, 'the registered sloping boundary retains its antialiased paint'
+      assert_equal 0, pixels[4 * 8 + 3][3], 'later blue page paint must stay above the display'
+      assert_equal 0, pixels[0][3], 'partial image alpha must remain transparent in the display'
+    end
+  end
+
   # Design: Codex (a61e131, 82d5d23), adapted to the Ghostscript decode.
   def test_masked_picture_display_copy_keeps_only_pixels_the_page_shows
     Dir.mktmpdir('su_display_copy_') do |dir|

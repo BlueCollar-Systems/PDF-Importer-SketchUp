@@ -61,7 +61,7 @@ module BlueCollarSystems
       ) do
         # PDF fill operators close for the face only. Stroke operators
         # b/b*/s/h set :closed; B/B* set this and leave the stroke open.
-        attr_accessor :fill_closed
+        attr_accessor :fill_closed, :source_collinear
       end
 
       Segment = Struct.new(
@@ -931,7 +931,7 @@ module BlueCollarSystems
           end
 
           if numeric_literal?(word)
-            push.call({ type: :number, value: word.to_f })
+            push.call({ type: :number, value: word.to_f, spelling: word })
           else
             if @nonpath_paint_orders && (word == 'Do' || word == 'sh')
               @nonpath_paint_orders << [@source_stream_index, i]
@@ -1123,16 +1123,21 @@ module BlueCollarSystems
             finish_subpath
             @current_point = [nums[0], nums[1]]
             @current_segments = [Segment.new(:move, [[nums[0], nums[1]]])]
+            @linear_vertices = [decimal_vertex(operands)]
           end
 
         when 'l'  # lineto
           if nums.length >= 2 && @current_point
             @current_segments << Segment.new(:line, [@current_point.dup, [nums[0], nums[1]]])
+            if @linear_vertices
+              @linear_vertices << decimal_vertex(operands)
+            end
             @current_point = [nums[0], nums[1]]
           end
 
         when 'c'  # curveto (cubic Bezier)
           if nums.length >= 6 && @current_point
+            @linear_vertices = nil
             @current_segments << Segment.new(:curve, [
               @current_point.dup,
               [nums[0], nums[1]],
@@ -1144,6 +1149,7 @@ module BlueCollarSystems
 
         when 'v'  # curveto (initial point = current)
           if nums.length >= 4 && @current_point
+            @linear_vertices = nil
             @current_segments << Segment.new(:curve, [
               @current_point.dup,
               @current_point.dup,
@@ -1155,6 +1161,7 @@ module BlueCollarSystems
 
         when 'y'  # curveto (final point = control 2)
           if nums.length >= 4 && @current_point
+            @linear_vertices = nil
             @current_segments << Segment.new(:curve, [
               @current_point.dup,
               [nums[0], nums[1]],
@@ -1303,9 +1310,38 @@ module BlueCollarSystems
       # ---------------------------------------------------------------
       # Path management
       # ---------------------------------------------------------------
+      # Use the PDF decimal operands, before the page or model transform can
+      # introduce rounding. A failed comparison leaves the fill intact.
+      def decimal_vertex(operands)
+        return nil unless operands.length == 2
+        pair = operands.map { |token| token[:spelling] }
+        pair if pair.all? { |s| s.is_a?(String) && s.bytesize <= 64 }
+      end
+
+      def source_collinear_contour?(vertices)
+        return false unless vertices && vertices.length >= 3 && vertices.all?
+        origin = vertices.first.map { |v| Rational(v) }
+        direction = nil
+        vertices.drop(1).each do |point|
+          dx = Rational(point[0]) - origin[0]
+          dy = Rational(point[1]) - origin[1]
+          next if dx.zero? && dy.zero?
+          if direction
+            return false unless direction[0] * dy == direction[1] * dx
+          else
+            direction = [dx, dy]
+          end
+        end
+        true
+      rescue ArgumentError, ZeroDivisionError
+        false
+      end
+
       def finish_subpath(closed = false, fill_closed = closed)
         if @current_segments && @current_segments.length > 0
           sp = SubPath.new(@current_segments, closed)
+          sp.source_collinear = source_collinear_contour?(@linear_vertices) if @current_path_ctm_proven
+          @linear_vertices = nil
           sp.fill_closed = fill_closed ? true : false
           @current_subpaths << sp
         end
@@ -1391,6 +1427,7 @@ module BlueCollarSystems
             Segment.new(seg.type, new_points)
           end
           built = SubPath.new(new_segments, sp.closed)
+          built.source_collinear = sp.source_collinear
           built.fill_closed = sp.fill_closed ? true : false
           built
         end

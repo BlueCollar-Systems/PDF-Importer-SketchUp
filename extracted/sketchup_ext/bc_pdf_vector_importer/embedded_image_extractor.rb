@@ -15,6 +15,7 @@ require_relative 'content_stream_parser'
 require_relative 'png_cropper'
 require_relative 'inline_image_composite'
 require_relative 'command_runner'
+require_relative 'dependency_resolver'
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -672,6 +673,9 @@ module BlueCollarSystems
           form_matrix = parse_array_nums(dict['/Matrix'])
           form_matrix = identity_matrix unless form_matrix && form_matrix.length >= 6
           combined = multiply_matrices(form_matrix, current_ctm)
+          if depth == 0 && write_files && !@masked_encoded_pending.empty? && clip_state[:unknown].empty? && dict['/Resources']
+            bind_pattern_mark(ref, dict, form_stream, form_resources, current_ctm, clip_state)
+          end
           strict_matrix = dict.key?('/Matrix') ? original_source_numbers(dict['/Matrix'],6) : identity_matrix
           polygon = original_box_polygon(dict['/BBox'], combined)
           reasons = clip_state[:unknown].dup
@@ -992,11 +996,69 @@ module BlueCollarSystems
         end
       end
 
+      # Some stamped pictures have a separate vector-only Form painted over
+      # them. Include that Form in the isolated display comparison. The
+      # full-page render still decides which pixels survive later paint.
+      MARK_OPERATORS = %w[q Q cm Do BT BI sh gs m l c v y h re W W* n S s f F f* B B* b b* cs scn].inject({}) { |h,k| h[k]=true; h }.freeze
+      MARK_PAINT = %w[S s f F f* B B* b b*].freeze
+
+      def pattern_mark_bounds(dict, stream, resources, parent, depth)
+        return nil if depth > MAX_FORM_DEPTH || stream.bytesize > 131072 || dict['/Group'] || dict['/OC']
+        matrix = dict['/Matrix'] ? original_source_numbers(dict['/Matrix'],6) : identity_matrix
+        return nil unless matrix
+        combined = multiply_matrices(matrix, parent)
+        current, stack, calls = combined, [], []
+        painted = pattern_space = patterned = false
+        ContentStreamParser.scan_operators(stream, MARK_OPERATORS) do |op, args|
+          case op
+          when 'BT', 'BI', 'sh', 'gs' then return nil
+          when 'q' then stack << [current, pattern_space]
+          when 'Q'
+            return nil if stack.empty?
+            current, pattern_space = stack.pop
+          when 'cm'
+            return nil unless args.length == 6 && args.all? { |x| x.is_a?(Numeric) && x.finite? }
+            current = multiply_matrices(args, current)
+          when 'Do' then calls << [args.last, current]
+          when 'cs' then pattern_space = args.last == '/Pattern'
+          when 'scn' then patterned = true if pattern_space && args.last.is_a?(String)
+          else painted = true if MARK_PAINT.include?(op)
+          end
+        end
+        return nil unless stack.empty?
+        if painted && patterned && calls.empty? && resources['/Pattern']
+          return original_box_polygon(dict['/BBox'], combined)
+        end
+        return nil unless !painted && calls.length == 1
+        name, child_matrix = calls.first
+        child_ref = xobject_ref(resources, name.to_s.sub(/\A\//,''))
+        child = child_ref && to_dict(@pdf.resolve_object(child_ref))
+        return nil unless child && child['/Subtype'] == '/Form'
+        next_stream = @pdf.get_stream_data(ref_obj_num(child_ref))
+        next_resources = to_dict(@pdf.resolve_object(child['/Resources'])) || resources
+        next_stream && pattern_mark_bounds(child, next_stream, next_resources, child_matrix, depth + 1)
+      end
+
+      def bind_pattern_mark(ref, dict, stream, resources, matrix, clip)
+        bounds = pattern_mark_bounds(dict, stream, resources, matrix, 0)
+        return unless bounds && clip[:clips].all? { |c| original_quad_covered?(c[:corners_pts], bounds) }
+        owners = @assets.select { |item| original_quad_covered?(item.corners_pts, bounds) }
+        return unless owners.length == 1
+        picture = @masked_encoded_pending.find { |candidate| candidate[:asset].equal?(owners.first) }
+        return unless picture
+        page_to_pixels = display_check_for(picture).fetch(:matrix)
+        (picture[:overlays] ||= []) << { :ref => ref, :matrix => multiply_matrices(matrix, page_to_pixels) }
+      rescue StandardError => error
+        # Failure to qualify a graphic must not suppress the ordinary Form walk.
+        Logger.warn('EmbeddedImages', "Could not classify an overlaid graphic: #{error.message}")
+      end
+
       # A SketchUp Image is a flat picture, so native faces and solid text
       # that the PDF painted underneath a picture can still be drawn over
       # it. For each masked picture, keep a copy of only the pixels the
       # original page really shows from it: fully opaque in the picture and
-      # rendered identically on a page holding the picture alone and on the
+      # rendered identically on a page holding the picture and its bound
+      # patterned Forms, in their original order, and on the
       # whole original page mapped onto the picture's own pixel grid (page
       # clip applied; see PDFParser#write_image_display_check_copy). Partly
       # transparent pixels and anything painted later stay transparent, so
@@ -1018,34 +1080,45 @@ module BlueCollarSystems
         begin
           pdf_path = File.join(dir, 'display-check.pdf')
           @pdf.write_image_display_check_copy(pdf_path, checks)
-          pixels = entries.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
-          # Unlike the picture decode, the original page may draw with
-          # repaired fonts and the like, so warnings are allowed; a real
-          # error stops the comparison rather than leave later paint out.
-          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dNOINTERPOLATE',
-                  '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'check_%04d.ppm'),
-                  '-f', pdf_path]
-          opts = { :timeout_s => [60.0 + pixels / 100_000.0, 300.0].min, :context => 'ImageDisplayCheck' }
-          if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
-            opts[:env] = ItemRasterPageRenderer.environment(exe)
-          end
-          run = CommandRunner.run(args, opts)
-          unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
-            output = [run[:stderr], run[:stdout]].map(&:to_s).join("\n")
-            detail = output.each_line.find { |line| line =~ /error/i }.to_s.strip[0, 200]
-            detail = 'timed out' if run[:timed_out]
-            message = "Ghostscript page comparison failed (exit #{run[:exitstatus].inspect})"
-            message += ": #{detail}" unless detail.empty?
-            raise ArgumentError, message
+          if entries.any? { |entry| Array(entry[:overlays]).empty? }
+            pixels = entries.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
+            # Unlike the picture decode, the original page may draw with
+            # repaired fonts and the like, so warnings are allowed; a real
+            # error stops the comparison rather than leave later paint out.
+            args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dNOINTERPOLATE',
+                    '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'check_%04d.ppm'),
+                    '-f', pdf_path]
+            opts = { :timeout_s => [60.0 + pixels / 100_000.0, 300.0].min, :context => 'ImageDisplayCheck' }
+            if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
+              opts[:env] = ItemRasterPageRenderer.environment(exe)
+            end
+            run = CommandRunner.run(args, opts)
+            unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
+              output = [run[:stderr], run[:stdout]].map(&:to_s).join("\n")
+              detail = output.each_line.find { |line| line =~ /error/i }.to_s.strip[0, 200]
+              detail = 'timed out' if run[:timed_out]
+              message = "Ghostscript page comparison failed (exit #{run[:exitstatus].inspect})"
+              message += ": #{detail}" unless detail.empty?
+              raise ArgumentError, message
+            end
           end
           entries.each_with_index do |entry, index|
             asset = entry[:asset]
             begin
               width = asset.width.to_i
               height = asset.height.to_i
-              alone = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 1)), width, height)
-              page = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 2)), width, height)
-              write_opaque_display!(entry, alone, page)
+              if Array(entry[:overlays]).empty?
+                alone = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 1)), width, height)
+                page = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 2)), width, height)
+                write_opaque_display!(entry, alone, page)
+              else
+                # Pattern boundaries need the source renderer's antialiasing
+                # and alpha. Compare the isolated and final pages pixel by pixel.
+                pair = [2 * index + 1, 2 * index + 2].map do |number|
+                  marked_display_rgba(pdf_path, number, width, height, dir)
+                end
+                write_opaque_display!(entry, pair[0], pair[1], 4)
+              end
             rescue StandardError => e
               asset.opaque_display = nil
               asset.appearance_warning = "Could not compare the picture with the source page: #{e.message}"
@@ -1063,6 +1136,30 @@ module BlueCollarSystems
         Array(finished).each { |entry| entry.delete(:rgba) }
       end
 
+      def marked_display_rgba(pdf_path, number, width, height, dir)
+        exe = DependencyResolver.find_pdftocairo
+        raise ArgumentError, 'the patterned graphic renderer is unavailable' unless exe
+        prefix = File.join(dir, "mark-#{number}")
+        args = [exe, '-png', '-singlefile', '-transp', '-r', '72', '-f', number.to_s,
+                '-l', number.to_s, pdf_path, prefix]
+        run = CommandRunner.run(args, :timeout_s => 90, :context => 'Patterned image display')
+        raise ArgumentError, 'patterned graphic rendering failed' unless run[:ok]
+        diagnostics = run[:stderr].to_s
+        unless diagnostics.strip.empty?
+          require_relative 'svg_text_renderer'
+          unless SvgTextRenderer.symbol_startup_diagnostics_only?(diagnostics) &&
+                 SvgTextRenderer.source_missing_display_fonts(diagnostics, pdf_path, exe).empty?
+            raise ArgumentError, 'patterned graphic render has unverified diagnostics'
+          end
+        end
+        raw = prefix + '.rgba'
+        image = PngCropper.prepare_rgba!(prefix + '.png', raw, false)
+        unless image[:pixel_width] == width && image[:pixel_height] == height
+          raise ArgumentError, 'patterned graphic dimensions disagree with the source picture'
+        end
+        File.binread(raw)
+      end
+
       # Page user space to the picture's pixel grid: the inverse of the
       # picture's CTM, then its sample size, so the unit square lands on
       # [0, width] x [0, height] and one sample is one 72 dpi pixel.
@@ -1075,27 +1172,35 @@ module BlueCollarSystems
         width = asset.width.to_i
         height = asset.height.to_i
         { :image_ref => entry[:image_ref] || "#{asset.obj_num.to_i} 0 R",
-          :width => width, :height => height, :page => asset.page_number.to_i,
+          :width => width, :height => height, :page => asset.page_number.to_i, :overlays => Array(entry[:overlays]),
           :matrix => multiply_matrices(inverse, [width.to_f, 0.0, 0.0, height.to_f, 0.0, 0.0]) }
       end
 
       # Only pixels that are fully opaque in the delivered picture and equal
       # in both renders are kept; every other pixel becomes transparent.
-      def write_opaque_display!(entry, alone, page)
+      def write_opaque_display!(entry, alone, page, channels = 3)
         asset = entry[:asset]
         pixels = asset.width.to_i * asset.height.to_i
         rgba = entry[:rgba]
         raise ArgumentError, 'decoded picture length differs from its dimensions' unless rgba.bytesize == pixels * 4
+        unless alone.bytesize == pixels * channels && page.bytesize == alone.bytesize
+          raise ArgumentError, 'display comparison samples differ from the picture dimensions'
+        end
         output = rgba.dup
+        marked = !Array(entry[:overlays]).empty?
         verified = 0
         pixel = 0
         while pixel < pixels
           target = pixel * 4
-          source = pixel * 3
-          if output.getbyte(target + 3) == 255 &&
+          source = pixel * channels
+          fully_painted = channels == 3 || (alone.getbyte(source + 3) == 255 && page.getbyte(source + 3) == 255)
+          if fully_painted && output.getbyte(target + 3) == 255 &&
              alone.getbyte(source) == page.getbyte(source) &&
              alone.getbyte(source + 1) == page.getbyte(source + 1) &&
              alone.getbyte(source + 2) == page.getbyte(source + 2)
+            if marked
+              output[target, 3] = alone.byteslice(source, 3)
+            end
             verified += 1
           else
             output.setbyte(target + 3, 0)

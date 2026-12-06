@@ -59,6 +59,8 @@ class ResolvedScaleTest < Minitest::Test
       '10 SPCS @ 11" = 9\'-2"',
       '17R @ 7" = 9\'-11"',
       '16T @ 11" = 14\'-8"',
+      '3 @ 1/2 in = 1 1/2 inches',
+      '3 SPACES @ 1 ft 6 in. = 4 ft 6 in.',
       "11 = 9'-2",
       'EQ 4 = 12',
       '4/15/2025 8:30:00 AM'
@@ -107,6 +109,22 @@ class ResolvedScaleTest < Minitest::Test
     assert_in_delta 12.0, M::ResolvedScaleDetect.resolve(
       page_with_text('DETAIL 2 MAX 1" = 1\'-0"', [30.0, 3.0], [:scale_like, :titleblock_like])
     ).factor, 0.01
+  end
+
+  def test_fractional_spacing_preserves_an_independent_drawing_scale
+    [
+      ['SCALE: 1:25', 25],
+      ['SCALE: 1:25; 3 @ 1/2 in = 1 1/2 inches', 25],
+      ['3 @ 1/2 in = 1 1/2 inches; SCALE: 1:25', 25],
+      ['4 x 4 POST; 1/4" = 1\'-0"', 48],
+      ['3 @ 1/2 inch = 1 1/2 inches; 1/4" = 1\'-0"', 48]
+    ].each do |note, expected|
+      scale = M::ResolvedScaleDetect.resolve(
+        page_with_text(note, [30.0, 3.0], [:scale_like, :titleblock_like])
+      )
+      assert_equal 'titleblock', scale.source, note
+      assert_in_delta expected, scale.factor, 0.01, note
+    end
   end
 
   def test_default_when_no_scale_text
