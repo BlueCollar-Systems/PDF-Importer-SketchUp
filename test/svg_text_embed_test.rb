@@ -206,6 +206,18 @@ class SvgTextEmbedTest < Minitest::Test
     end
   end
 
+  def test_embedded_symbol_family_subset_supplies_its_own_program
+    warning = "Syntax Error: No display font for 'Symbol'"
+    embedded = PDFFONTS_ALL_EMBEDDED.sub('ABCDEE+Calibri', 'ABCDEE+SegoeUISymbol')
+    with_inventory_runs([inventory_run(embedded, true, warning)]) do
+      assert_empty R.source_missing_display_fonts(warning, 'subset.pdf', 'cairo')
+    end
+    unresolved = embedded.sub('yes yes yes', 'no  yes yes')
+    with_inventory_runs([inventory_run(unresolved, true, warning)]) do
+      assert_equal ['Symbol'], R.source_missing_display_fonts(warning, 'unresolved.pdf', 'cairo')
+    end
+  end
+
   def test_symbol_font_in_source_is_not_excused_as_startup_warning
     warning = "Syntax Error: No display font for 'Symbol'\n"
     with_inventory_runs([inventory_run(PDFFONTS_WITH_UNEMBEDDED, true, warning)]) do

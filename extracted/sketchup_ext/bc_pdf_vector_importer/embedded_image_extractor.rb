@@ -15,6 +15,7 @@ require_relative 'content_stream_parser'
 require_relative 'png_cropper'
 require_relative 'inline_image_composite'
 require_relative 'command_runner'
+require_relative 'dependency_resolver'
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -1079,34 +1080,45 @@ module BlueCollarSystems
         begin
           pdf_path = File.join(dir, 'display-check.pdf')
           @pdf.write_image_display_check_copy(pdf_path, checks)
-          pixels = entries.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
-          # Unlike the picture decode, the original page may draw with
-          # repaired fonts and the like, so warnings are allowed; a real
-          # error stops the comparison rather than leave later paint out.
-          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dNOINTERPOLATE',
-                  '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'check_%04d.ppm'),
-                  '-f', pdf_path]
-          opts = { :timeout_s => [60.0 + pixels / 100_000.0, 300.0].min, :context => 'ImageDisplayCheck' }
-          if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
-            opts[:env] = ItemRasterPageRenderer.environment(exe)
-          end
-          run = CommandRunner.run(args, opts)
-          unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
-            output = [run[:stderr], run[:stdout]].map(&:to_s).join("\n")
-            detail = output.each_line.find { |line| line =~ /error/i }.to_s.strip[0, 200]
-            detail = 'timed out' if run[:timed_out]
-            message = "Ghostscript page comparison failed (exit #{run[:exitstatus].inspect})"
-            message += ": #{detail}" unless detail.empty?
-            raise ArgumentError, message
+          if entries.any? { |entry| Array(entry[:overlays]).empty? }
+            pixels = entries.inject(0) { |sum, entry| sum + entry[:asset].width.to_i * entry[:asset].height.to_i }
+            # Unlike the picture decode, the original page may draw with
+            # repaired fonts and the like, so warnings are allowed; a real
+            # error stops the comparison rather than leave later paint out.
+            args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR', '-dNOINTERPOLATE',
+                    '-sDEVICE=ppmraw', '-r72', '-sOutputFile=' + File.join(dir, 'check_%04d.ppm'),
+                    '-f', pdf_path]
+            opts = { :timeout_s => [60.0 + pixels / 100_000.0, 300.0].min, :context => 'ImageDisplayCheck' }
+            if defined?(ItemRasterPageRenderer) && ItemRasterPageRenderer.respond_to?(:environment)
+              opts[:env] = ItemRasterPageRenderer.environment(exe)
+            end
+            run = CommandRunner.run(args, opts)
+            unless run[:ok] && run[:exitstatus] == 0 && !run[:timed_out]
+              output = [run[:stderr], run[:stdout]].map(&:to_s).join("\n")
+              detail = output.each_line.find { |line| line =~ /error/i }.to_s.strip[0, 200]
+              detail = 'timed out' if run[:timed_out]
+              message = "Ghostscript page comparison failed (exit #{run[:exitstatus].inspect})"
+              message += ": #{detail}" unless detail.empty?
+              raise ArgumentError, message
+            end
           end
           entries.each_with_index do |entry, index|
             asset = entry[:asset]
             begin
               width = asset.width.to_i
               height = asset.height.to_i
-              alone = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 1)), width, height)
-              page = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 2)), width, height)
-              write_opaque_display!(entry, alone, page)
+              if Array(entry[:overlays]).empty?
+                alone = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 1)), width, height)
+                page = read_ppm_rgb(File.join(dir, format('check_%04d.ppm', 2 * index + 2)), width, height)
+                write_opaque_display!(entry, alone, page)
+              else
+                # Pattern boundaries need the source renderer's antialiasing
+                # and alpha. Compare the isolated and final pages pixel by pixel.
+                pair = [2 * index + 1, 2 * index + 2].map do |number|
+                  marked_display_rgba(pdf_path, number, width, height, dir)
+                end
+                write_opaque_display!(entry, pair[0], pair[1], 4)
+              end
             rescue StandardError => e
               asset.opaque_display = nil
               asset.appearance_warning = "Could not compare the picture with the source page: #{e.message}"
@@ -1122,6 +1134,30 @@ module BlueCollarSystems
         end
       ensure
         Array(finished).each { |entry| entry.delete(:rgba) }
+      end
+
+      def marked_display_rgba(pdf_path, number, width, height, dir)
+        exe = DependencyResolver.find_pdftocairo
+        raise ArgumentError, 'the patterned graphic renderer is unavailable' unless exe
+        prefix = File.join(dir, "mark-#{number}")
+        args = [exe, '-png', '-singlefile', '-transp', '-r', '72', '-f', number.to_s,
+                '-l', number.to_s, pdf_path, prefix]
+        run = CommandRunner.run(args, :timeout_s => 90, :context => 'Patterned image display')
+        raise ArgumentError, 'patterned graphic rendering failed' unless run[:ok]
+        diagnostics = run[:stderr].to_s
+        unless diagnostics.strip.empty?
+          require_relative 'svg_text_renderer'
+          unless SvgTextRenderer.symbol_startup_diagnostics_only?(diagnostics) &&
+                 SvgTextRenderer.source_missing_display_fonts(diagnostics, pdf_path, exe).empty?
+            raise ArgumentError, 'patterned graphic render has unverified diagnostics'
+          end
+        end
+        raw = prefix + '.rgba'
+        image = PngCropper.prepare_rgba!(prefix + '.png', raw, false)
+        unless image[:pixel_width] == width && image[:pixel_height] == height
+          raise ArgumentError, 'patterned graphic dimensions disagree with the source picture'
+        end
+        File.binread(raw)
       end
 
       # Page user space to the picture's pixel grid: the inverse of the
@@ -1142,19 +1178,23 @@ module BlueCollarSystems
 
       # Only pixels that are fully opaque in the delivered picture and equal
       # in both renders are kept; every other pixel becomes transparent.
-      def write_opaque_display!(entry, alone, page)
+      def write_opaque_display!(entry, alone, page, channels = 3)
         asset = entry[:asset]
         pixels = asset.width.to_i * asset.height.to_i
         rgba = entry[:rgba]
         raise ArgumentError, 'decoded picture length differs from its dimensions' unless rgba.bytesize == pixels * 4
+        unless alone.bytesize == pixels * channels && page.bytesize == alone.bytesize
+          raise ArgumentError, 'display comparison samples differ from the picture dimensions'
+        end
         output = rgba.dup
         marked = !Array(entry[:overlays]).empty?
         verified = 0
         pixel = 0
         while pixel < pixels
           target = pixel * 4
-          source = pixel * 3
-          if output.getbyte(target + 3) == 255 &&
+          source = pixel * channels
+          fully_painted = channels == 3 || (alone.getbyte(source + 3) == 255 && page.getbyte(source + 3) == 255)
+          if fully_painted && output.getbyte(target + 3) == 255 &&
              alone.getbyte(source) == page.getbyte(source) &&
              alone.getbyte(source + 1) == page.getbyte(source + 1) &&
              alone.getbyte(source + 2) == page.getbyte(source + 2)
