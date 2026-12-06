@@ -238,6 +238,35 @@ class SourceFillRetentionTest < Minitest::Test
     assert_equal 1,entities.to_a.grep(Fixture::ComponentInstance).length
     assert_empty builder.fill_delivery_failures
   end
+  def test_thin_triangle_above_the_small_extent_is_delivered_by_scaled_retry
+    # Fictional sliver about 0.023 in by 0.017 in, every edge longer than the
+    # short-edge screen, closed with a repeat of the first point, like the
+    # rejected arrowheads on the stairs set.
+    points=[point(31.3,34.05),point(31.323,34.067),point(31.3114,34.0587),point(31.3,34.05)]
+    clean=builder.send(:build_face_loop,points)
+    assert_equal 3,clean.length
+    assert_operator builder.send(:face_loop_max_extent,clean),:>,0.01
+    edges=clean.each_with_index.map { |p,i| p.distance(clean[(i+1)%3]).to_f }
+    assert_operator edges.min,:>=,Builder::SMALL_FACE_DIRECT_MAX_EXTENT
+    entities=PartialPlanarFailureEntities.new
+    assert draw(entities,points)
+    builder.send(:flush_deferred_small_faces!)
+    assert_empty entities.to_a.grep(Fixture::Face)
+    instance=entities.to_a.grep(Fixture::ComponentInstance).fetch(0)
+    assert_equal 3,instance.definition.entities.to_a.grep(Fixture::Face).fetch(0).points.length
+    assert_empty builder.fill_delivery_failures
+  end
+  def test_planar_rejection_of_a_larger_quadrilateral_is_still_reported
+    points=[point(0,0),point(0.03,0),point(0.03,0.02),point(0,0.02),point(0,0)]
+    entities=PartialPlanarFailureEntities.new
+    refute draw(entities,points)
+    builder.send(:flush_deferred_small_faces!)
+    assert_empty builder.instance_variable_get(:@deferred_small_face_batches)
+    assert_empty entities.to_a
+    record=builder.fill_delivery_failures.fetch(0)
+    assert_equal 'native_fill_exception',record[:reason]
+    assert_equal 'Points are not planar',record[:detail]
+  end
   def test_uncertain_direct_recovery_cleanup_does_not_enqueue_a_success
     points=[point(0,0),point(0.006,0),point(0.006,0.006),point(0,0.006)]
     assert_raises(Builder::FillRollbackFailure) { draw(UncertainPlanarCleanupEntities.new,points) }
