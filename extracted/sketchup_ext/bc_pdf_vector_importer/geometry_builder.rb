@@ -2063,8 +2063,14 @@ module BlueCollarSystems
             @fill_delivery_failures.empty? || @fill_delivery_failures.last[:original_source_input_sha256] != (@source_fill_context || {})[:original_source_input_sha256]
           raise FillRollbackFailure.new(error.message, @fill_delivery_failures)
         rescue StandardError => e
+          # Three points always lie in one plane, so SketchUp 2017 rejecting a
+          # triangle as "not planar" means the triangle is thinner than its
+          # native tolerance, whatever its length. The 87-page stairs set has
+          # 107 such arrowhead slivers on sheets 6 and 7, each about 0.02 in
+          # across. The exact scaled construction delivers them, as it does
+          # for contours under 0.01 in (Codex's 515c97b, ported).
           if e.message.to_s.include?('Points are not planar') &&
-             face_loop_max_extent(clean) < 0.01
+             (clean.length == 3 || face_loop_max_extent(clean) < 0.01)
             # A rejected direct add_face can still leave owned native edges
             # or faces. The enlarged retry must start from the exact before
             # inventory; its success is not permission to retain those pieces.
