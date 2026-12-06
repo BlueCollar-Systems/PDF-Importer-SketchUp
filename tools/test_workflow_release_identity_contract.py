@@ -131,6 +131,14 @@ class WorkflowReleaseIdentityContractTest(unittest.TestCase):
         self.assertIn("needs.release-plan.outputs.build_ref", detach)
         self.assertIn("git rev-parse HEAD", detach)
 
+    def test_tested_rbz_is_compared_before_any_release_mutation(self):
+        workflow = _workflow_text()
+        release = _job(workflow, "release")
+        step = _step(release, "Verify downloaded Windows RBZ identity")
+        self.assertIn("TESTED_RBZ_SHA256: ${{ inputs.tested_rbz_sha256 }}", step)
+        self.assertRegex(step, r'(?s)if \[\[ -n "\$TESTED_RBZ_SHA256" && "\$\{TESTED_RBZ_SHA256,,\}" != "\$ACTUAL_SHA256" \]\]; then.*?exit 1')
+        self.assertLess(release.index(step), release.index("Complete or verify immutable release"))
+
     def test_completion_is_id_bound_exact_and_fail_closed(self):
         release = _job(_workflow_text(), "release")
         completion = _step(release, "Complete or verify immutable release")
