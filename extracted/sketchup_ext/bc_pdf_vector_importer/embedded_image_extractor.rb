@@ -672,6 +672,9 @@ module BlueCollarSystems
           form_matrix = parse_array_nums(dict['/Matrix'])
           form_matrix = identity_matrix unless form_matrix && form_matrix.length >= 6
           combined = multiply_matrices(form_matrix, current_ctm)
+          if depth == 0 && write_files && !@masked_encoded_pending.empty? && clip_state[:unknown].empty? && dict['/Resources']
+            bind_pattern_mark(ref, dict, form_stream, form_resources, current_ctm, clip_state)
+          end
           strict_matrix = dict.key?('/Matrix') ? original_source_numbers(dict['/Matrix'],6) : identity_matrix
           polygon = original_box_polygon(dict['/BBox'], combined)
           reasons = clip_state[:unknown].dup
@@ -992,11 +995,69 @@ module BlueCollarSystems
         end
       end
 
+      # Some stamped pictures have a separate vector-only Form painted over
+      # them. Include that Form in the isolated display comparison. The
+      # full-page render still decides which pixels survive later paint.
+      MARK_OPERATORS = %w[q Q cm Do BT BI sh gs m l c v y h re W W* n S s f F f* B B* b b* cs scn].inject({}) { |h,k| h[k]=true; h }.freeze
+      MARK_PAINT = %w[S s f F f* B B* b b*].freeze
+
+      def pattern_mark_bounds(dict, stream, resources, parent, depth)
+        return nil if depth > MAX_FORM_DEPTH || stream.bytesize > 131072 || dict['/Group'] || dict['/OC']
+        matrix = dict['/Matrix'] ? original_source_numbers(dict['/Matrix'],6) : identity_matrix
+        return nil unless matrix
+        combined = multiply_matrices(matrix, parent)
+        current, stack, calls = combined, [], []
+        painted = pattern_space = patterned = false
+        ContentStreamParser.scan_operators(stream, MARK_OPERATORS) do |op, args|
+          case op
+          when 'BT', 'BI', 'sh', 'gs' then return nil
+          when 'q' then stack << [current, pattern_space]
+          when 'Q'
+            return nil if stack.empty?
+            current, pattern_space = stack.pop
+          when 'cm'
+            return nil unless args.length == 6 && args.all? { |x| x.is_a?(Numeric) && x.finite? }
+            current = multiply_matrices(args, current)
+          when 'Do' then calls << [args.last, current]
+          when 'cs' then pattern_space = args.last == '/Pattern'
+          when 'scn' then patterned = true if pattern_space && args.last.is_a?(String)
+          else painted = true if MARK_PAINT.include?(op)
+          end
+        end
+        return nil unless stack.empty?
+        if painted && patterned && calls.empty? && resources['/Pattern']
+          return original_box_polygon(dict['/BBox'], combined)
+        end
+        return nil unless !painted && calls.length == 1
+        name, child_matrix = calls.first
+        child_ref = xobject_ref(resources, name.to_s.sub(/\A\//,''))
+        child = child_ref && to_dict(@pdf.resolve_object(child_ref))
+        return nil unless child && child['/Subtype'] == '/Form'
+        next_stream = @pdf.get_stream_data(ref_obj_num(child_ref))
+        next_resources = to_dict(@pdf.resolve_object(child['/Resources'])) || resources
+        next_stream && pattern_mark_bounds(child, next_stream, next_resources, child_matrix, depth + 1)
+      end
+
+      def bind_pattern_mark(ref, dict, stream, resources, matrix, clip)
+        bounds = pattern_mark_bounds(dict, stream, resources, matrix, 0)
+        return unless bounds && clip[:clips].all? { |c| original_quad_covered?(c[:corners_pts], bounds) }
+        owners = @assets.select { |item| original_quad_covered?(item.corners_pts, bounds) }
+        return unless owners.length == 1
+        picture = @masked_encoded_pending.find { |candidate| candidate[:asset].equal?(owners.first) }
+        return unless picture
+        page_to_pixels = display_check_for(picture).fetch(:matrix)
+        (picture[:overlays] ||= []) << { :ref => ref, :matrix => multiply_matrices(matrix, page_to_pixels) }
+      rescue StandardError => error
+        # Failure to qualify a graphic must not suppress the ordinary Form walk.
+        Logger.warn('EmbeddedImages', "Could not classify an overlaid graphic: #{error.message}")
+      end
+
       # A SketchUp Image is a flat picture, so native faces and solid text
       # that the PDF painted underneath a picture can still be drawn over
       # it. For each masked picture, keep a copy of only the pixels the
       # original page really shows from it: fully opaque in the picture and
-      # rendered identically on a page holding the picture alone and on the
+      # rendered identically on a page holding the picture and its bound
+      # patterned Forms, in their original order, and on the
       # whole original page mapped onto the picture's own pixel grid (page
       # clip applied; see PDFParser#write_image_display_check_copy). Partly
       # transparent pixels and anything painted later stay transparent, so
@@ -1075,7 +1136,7 @@ module BlueCollarSystems
         width = asset.width.to_i
         height = asset.height.to_i
         { :image_ref => entry[:image_ref] || "#{asset.obj_num.to_i} 0 R",
-          :width => width, :height => height, :page => asset.page_number.to_i,
+          :width => width, :height => height, :page => asset.page_number.to_i, :overlays => Array(entry[:overlays]),
           :matrix => multiply_matrices(inverse, [width.to_f, 0.0, 0.0, height.to_f, 0.0, 0.0]) }
       end
 
@@ -1087,6 +1148,7 @@ module BlueCollarSystems
         rgba = entry[:rgba]
         raise ArgumentError, 'decoded picture length differs from its dimensions' unless rgba.bytesize == pixels * 4
         output = rgba.dup
+        marked = !Array(entry[:overlays]).empty?
         verified = 0
         pixel = 0
         while pixel < pixels
@@ -1096,6 +1158,9 @@ module BlueCollarSystems
              alone.getbyte(source) == page.getbyte(source) &&
              alone.getbyte(source + 1) == page.getbyte(source + 1) &&
              alone.getbyte(source + 2) == page.getbyte(source + 2)
+            if marked
+              output[target, 3] = alone.byteslice(source, 3)
+            end
             verified += 1
           else
             output.setbyte(target + 3, 0)
