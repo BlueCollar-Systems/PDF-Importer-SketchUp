@@ -144,6 +144,23 @@ class SourceFillRetentionTest < Minitest::Test
     builder.send(:draw_source_fill,entities,points,path,7,1,nil,[0,0,0],true)
   end
 
+  def test_exact_source_decimal_zero_area_does_not_discard_stroke_or_thin_neighbor
+    data = "1 0 0 1 2.7 3.1 cm 10.24 12.31 m 10.11 12.18 l 10.03 12.10 l h B\n" +
+           "10.24 12.31 m 10.11 12.18 l 10.03 12.1000000000000001 l h f\n"
+    collinear, narrow = Parser.new([data],nil).parse
+    assert collinear.stroke
+    refute builder.send(:subpath_filled?,collinear.subpaths.first)
+    assert builder.send(:subpath_filled?,narrow.subpaths.first)
+  end
+
+  def test_exact_source_collinearity_survives_repeated_vertices_and_long_contours
+    paths = Parser.new(["0 0 m 0 0 l 2 2 l 3 3 l 4 4 l 5 5 l h B\n" +
+      "0 0 m 0 0 l 2 2 l 3 3 l 4.00000000000000001 4 l 5 5 l h f\n"],nil).parse
+    assert paths.first.stroke
+    assert paths.first.subpaths.first.source_collinear
+    refute paths.last.subpaths.first.source_collinear
+  end
+
   def test_exact_closing_marker_is_removed_independently_of_native_length_comparison
     model=Fixture::Model.new
     built=Builder.new(model,[],[],[0,0,300,300],:merge_tolerance=>0.0)
@@ -603,16 +620,9 @@ class SourceFillRetentionTest < Minitest::Test
     assert_empty result[:fill_delivery_failures]
   end
 
-  def test_source_decimal_proof_rejects_computed_values_and_curves
-    b=builder
-    assert_equal Rational(240012,100),b.send(:source_decimal,2400.12)
-    assert_nil b.send(:source_decimal,0.1+0.2)
-    assert_nil b.send(:source_decimal,1.0e20)
-    assert_nil b.send(:source_decimal,Float::NAN)
-    refute b.send(:proven_zero_area_source_contour?,[[0.1+0.2,0.0],[1.0,1.0],[2.0,2.0]])
-    assert b.send(:proven_zero_area_source_contour?,[[5.5,5.5],[5.5,5.5],[5.5,5.5]])
+  def test_curved_contours_are_never_certified_collinear_from_flattened_points
     curved=source_page("10 10 m 20 20 30 30 40 40 c 10 10 l h f*\n").first.subpaths.first
-    assert_nil b.send(:source_line_points,curved,[[10,10],[40,40],[10,10]])
+    refute curved.source_collinear
   end
 
 end

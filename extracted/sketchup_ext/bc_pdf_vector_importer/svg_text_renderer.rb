@@ -1263,7 +1263,13 @@ module BlueCollarSystems
           symbol_startup_diagnostics_only?(inventory[:stderr]) &&
           pdffonts_inventory_complete?(inventory[:stdout])
         rows = inventory[:stdout].lines.map(&:strip).reject(&:empty?)[2..-1]
-        return missing if rows.any? { |row| row =~ /symbol/i }
+        # An embedded subset such as SegoeUISymbol has its own font program.
+        # Only a real Symbol row or an unresolved Symbol-family name needs the display font.
+        return missing if rows.any? do |row|
+          name = row.split.first.sub(/\A[A-Z]{6}\+/, '')
+          name =~ /symbol/i && (name.casecmp('Symbol') == 0 ||
+            row !~ /\s+yes\s+(?:yes|no)\s+(?:yes|no)\s+\d+\s+\d+\z/)
+        end
         missing.reject { |name| name == 'Symbol' }
       rescue StandardError
         missing || missing_display_fonts(stderr)

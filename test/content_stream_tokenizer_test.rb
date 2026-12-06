@@ -150,7 +150,7 @@ def regex_tokenize(stream)
     end
 
     if word =~ /\A[+-]?\d*\.?\d+\z/
-      tokens << { type: :number, value: word.to_f }
+      tokens << { type: :number, value: word.to_f, spelling: word }
     else
       tokens << { type: :operator, value: word }
     end
