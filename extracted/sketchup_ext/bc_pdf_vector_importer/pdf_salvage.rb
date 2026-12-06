@@ -14,6 +14,17 @@
 # import report, Import Health and the end-of-import status line say parts
 # of the drawing may be missing (DAMAGED_PDF_WARNING).
 #
+# K9 (owner ruling 2026-12-06: repair and warn). The screen-visibility pass
+# re-reads the ORIGINAL with Ghostscript -dPDFSTOPONERROR, which refuses any
+# file Ghostscript has to repair (bad startxref, no xref, shifted offsets,
+# leading junk, broken page tree). For a damaged file only, a strict refusal
+# is retried once with Ghostscript's own repair (no -dPDFSTOPONERROR). When
+# that cannot deliver Poppler's page count with drawing on it (Ghostscript
+# cannot rebuild a broken page tree), Poppler's rebuilt copy is imported
+# instead. Both go ahead with DAMAGED_PDF_WARNING; the salvage note names the
+# route. Only when neither has anything to draw is the file refused. Intact,
+# annotation-only and empty-password files never take this path.
+#
 # Ruby 2.2 compatible (SketchUp Make 2017).
 
 require 'fileutils'
@@ -29,6 +40,18 @@ module BlueCollarSystems
       # Raised only when the file cannot be imported at all; message is
       # user-readable and reported without a backtrace.
       class SalvageError < StandardError; end
+
+      # K9: the strict Ghostscript screen pass ran and refused the file (an
+      # error, a warning, or pages it could not keep). A damaged file is then
+      # repaired instead (repair_after_strict_refusal). A missing helper, a
+      # time limit or a source that changed is a plain SalvageError and is
+      # never retried.
+      class StrictNormalizationRefused < SalvageError; end
+
+      # Content-stream operators that put ink on the page. A repaired file
+      # whose pages have none of these delivered nothing (Ghostscript writes
+      # one blank page when it cannot read the page tree).
+      PAINT_OPERATORS = %w(S s f F f* B B* b b* sh Do Tj TJ ' " BI).freeze
 
       SALVAGE_TIMEOUT_S = 120
       ANNOTATION_SECONDS_PER_PAGE = 5
@@ -111,16 +134,26 @@ module BlueCollarSystems
             # Cairo is a page-count recovery oracle only: its PDF output uses
             # print flags, so importing it could lose visible non-print notes.
             # Normalize the ORIGINAL source with screen visibility instead.
+            # K9: a damaged file the strict pass refuses is repaired, and
+            # Poppler's copy is imported only as the last resort.
+            keep_recovery = false
             begin
               inventory = PDFParser.new(out)
               inventory.parse
-              normalized = normalize_annotation_appearances(pdf_path, inventory.page_count)
-              note = "recovered PDF with screen-visible annotation appearances (#{reason})"
+              page_count = inventory.page_count
+              begin
+                normalized = normalize_annotation_appearances(pdf_path, page_count)
+                note = "recovered PDF with screen-visible annotation appearances (#{reason})"
+              rescue StrictNormalizationRefused => refusal
+                raise unless damage_reason?(reason)
+                normalized, note = repair_after_strict_refusal(pdf_path, out, page_count, reason, refusal)
+                keep_recovery = (normalized == out)
+              end
               log_info("#{File.basename(pdf_path)}: #{note}")
               return [normalized, note, damage_reason?(reason)]
             ensure
               inventory.release if inventory
-              cleanup(out)
+              cleanup(out) unless keep_recovery
             end
           end
 
@@ -202,6 +235,82 @@ module BlueCollarSystems
         # matter: pdftocairo -pdf uses print visibility and drops non-printing
         # visible notes (or exposes print-only hidden notes). Never use it here.
         def normalize_annotation_appearances(pdf_path, recovered_page_count = nil)
+          screen_normalize(pdf_path, recovered_page_count, false)
+        end
+
+        # K9: the same screen-visibility pass on a DAMAGED original, with
+        # Ghostscript's own repair (no -dPDFSTOPONERROR). Its repair notes
+        # are logged, not refused. The output must keep Poppler's page count,
+        # leave no annotations behind and draw something; otherwise it raises
+        # SalvageError.
+        def repair_annotation_appearances(pdf_path, recovered_page_count)
+          screen_normalize(pdf_path, recovered_page_count, true)
+        end
+
+        # K9: the strict pass refused a damaged file. Try Ghostscript's repair
+        # of the original, then Poppler's rebuilt copy (recovery_path, already
+        # verified to have pages). Returns [path_to_import, note]. Raises
+        # SalvageError only when neither delivers any drawing.
+        def repair_after_strict_refusal(pdf_path, recovery_path, page_count, reason, refusal)
+          log_warn('Ghostscript strict pass refused a damaged PDF (' + refusal.message.to_s[0, 300] +
+            "); retrying with Ghostscript's own repair.")
+          begin
+            repaired = repair_annotation_appearances(pdf_path, page_count)
+            return [repaired, 'repaired PDF with Ghostscript after its strict pass refused it; ' \
+              "screen-visible annotation appearances kept (#{reason})"]
+          rescue SalvageError => repair_error
+            ghostscript_problem = repair_error.message.to_s
+            log_warn('Ghostscript repair did not deliver the damaged PDF: ' + ghostscript_problem[0, 300])
+          end
+          poppler_problem = drawing_problem(recovery_path, page_count)
+          unless poppler_problem
+            log_warn("Importing Poppler's rebuilt copy; annotation visibility follows its print settings.")
+            return [recovery_path, "repaired PDF from Poppler's rebuilt copy after Ghostscript could not " \
+              "read it; annotations follow print visibility (#{reason})"]
+          end
+          raise SalvageError, 'This PDF is damaged and could not be repaired. Ghostscript: ' +
+            ghostscript_problem[0, 200] + " Poppler's rebuilt copy: " + poppler_problem +
+            '. Re-save the PDF from the program that made it and import again. ' \
+            'No incomplete import was created.'
+        end
+
+        # nil when the PDF at path has expected_count pages (any count when
+        # nil) and at least one of them puts ink on the page; otherwise a
+        # short reason. Stops at the first page that draws.
+        def drawing_problem(path, expected_count = nil)
+          check = PDFParser.new(path)
+          check.parse
+          count = check.page_count
+          if expected_count && count != expected_count
+            return 'expected ' + expected_count.to_s + ' pages, found ' + count.to_s
+          end
+          return 'no pages' unless count > 0
+          painted = (1..count).any? do |page|
+            data = begin
+              check.page_data(page)
+            rescue StandardError
+              nil
+            end
+            streams = data ? (data[:content_streams] || []) : []
+            streams.any? { |stream| stream.is_a?(String) && stream_paints?(stream) }
+          end
+          painted ? nil : 'no page draws anything'
+        rescue StandardError => error
+          'could not be read (' + error.message.to_s[0, 200] + ')'
+        ensure
+          check.release if check
+        end
+
+        # True when a content stream holds a painting operator. Names and
+        # literal strings are dropped first so '/S' or '(f)' never count.
+        def stream_paints?(stream)
+          text = stream.dup
+          text.force_encoding(Encoding::BINARY)
+          text = text.gsub(/\([^()]*\)/, ' ').gsub(/\/[^\s\/\[\]<>(){}%]*/, ' ')
+          text.split(/[\s\[\]<>{}]+/).any? { |token| PAINT_OPERATORS.include?(token) }
+        end
+
+        def screen_normalize(pdf_path, recovered_page_count, repair)
           exe = DependencyResolver.find_ghostscript
           raise SalvageError, 'Visible PDF annotations require the bundled Ghostscript helper; repair the importer installation.' unless exe
           before = Digest::SHA256.file(pdf_path).hexdigest
@@ -226,24 +335,27 @@ module BlueCollarSystems
             end
           end
           accepted = false
-          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dPDFSTOPONERROR',
-                  '-sDEVICE=pdfwrite', '-dCompatibilityLevel=1.7',
+          # K9: the repair run is the same command without -dPDFSTOPONERROR.
+          stop_on_error = repair ? [] : ['-dPDFSTOPONERROR']
+          context = repair ? 'PdfAnnotationRepair' : 'PdfAnnotationNormalization'
+          args = [exe, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE'] + stop_on_error +
+                 ['-sDEVICE=pdfwrite', '-dCompatibilityLevel=1.7',
                   '-dPrinted=false', '-dPreserveAnnots=false', '-dShowAnnots=true',
                   '-dAutoRotatePages=/None', '-dDownsampleColorImages=false',
                   '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false',
                   '-sOutputFile=' + out, '-f', input]
           run = if defined?(CommandRunner) && CommandRunner.respond_to?(:run)
-                  CommandRunner.run(args, :timeout_s=>timeout_s, :context=>'PdfAnnotationNormalization')
+                  CommandRunner.run(args, :timeout_s=>timeout_s, :context=>context)
                 else
                   fallback_run_pdftocairo(args)
                 end
           validation = PopplerResultValidator.validate(run, :executable=>exe,
-            :argv=>args, :context=>'PdfAnnotationNormalization', :attempt=>1,
+            :argv=>args, :context=>context, :attempt=>1,
             :representation=>:vector_pdf_annotation_normalization,
             :artifacts=>[out], :artifact_policy=>:all_nonempty)
           unless validation && validation[:ok]
-            PopplerResultValidator.log_rejection(validation, 'PdfAnnotationNormalization')
-            log_helper_output(run, input)
+            PopplerResultValidator.log_rejection(validation, context)
+            log_helper_output(run, input, repair)
             detail = if run && run[:timed_out]
                        'time limit of ' + timeout_s.to_s + 's reached for ' + count.to_s + ' pages'
                      else
@@ -251,12 +363,23 @@ module BlueCollarSystems
                        'helper failed' + (summary ? ': ' + summary : '') +
                          '; see the import log for the exact process evidence'
                      end
-            raise SalvageError, 'Could not preserve visible PDF annotations: vector normalization failed (' +
+            if repair
+              raise SalvageError, 'repair failed (' + detail + ').'
+            end
+            # A time limit is not a refusal of the file: never retried.
+            error_class = run && run[:timed_out] ? SalvageError : StrictNormalizationRefused
+            raise error_class, 'Could not preserve visible PDF annotations: vector normalization failed (' +
               detail + '). No incomplete import was created.'
           end
           unless run[:stderr].to_s.strip.empty? && run[:stdout].to_s.strip.empty?
-            raise SalvageError, 'Annotation normalization reported a PDF/font warning; repair the reported source or helper problem before importing. ' +
-              (run[:stderr].to_s + ' ' + run[:stdout].to_s).strip[0,600]
+            if repair
+              # Repair notes ("**** Warning: File has some garbage before
+              # %PDF-") are expected here; keep them in the import log.
+              log_repair_notes(run)
+            else
+              raise StrictNormalizationRefused, 'Annotation normalization reported a PDF/font warning; repair the reported source or helper problem before importing. ' +
+                (run[:stderr].to_s + ' ' + run[:stdout].to_s).strip[0,600]
+            end
           end
           raise SalvageError, 'PDF changed during annotation normalization.' unless Digest::SHA256.file(pdf_path).hexdigest == before
           if navigation_copy_sha && Digest::SHA256.file(navigation_copy).hexdigest != navigation_copy_sha
@@ -266,9 +389,17 @@ module BlueCollarSystems
           check.parse
           remaining = (1..check.page_count).select { |page| check.page_has_annotations?(page) }
           unless check.page_count == count && remaining.empty?
-            raise SalvageError, 'Annotation normalization did not preserve every page as complete page content ' +
+            if repair
+              raise SalvageError, 'repair kept ' + check.page_count.to_s + ' of ' + count.to_s + ' pages' +
+                (remaining.empty? ? '' : ' and left annotations on pages ' + remaining.join(',')) + '.'
+            end
+            raise StrictNormalizationRefused, 'Annotation normalization did not preserve every page as complete page content ' +
               '(expected ' + count.to_s + ' pages, found ' + check.page_count.to_s +
               '; remaining annotation pages: ' + remaining.join(',') + ').'
+          end
+          if repair
+            problem = drawing_problem(out, count)
+            raise SalvageError, 'repair delivered nothing to draw (' + problem + ').' if problem
           end
           temp_salvages << out
           accepted = true
@@ -276,7 +407,8 @@ module BlueCollarSystems
         rescue SalvageError
           raise
         rescue StandardError => error
-          raise SalvageError, 'Could not preserve visible PDF annotations: ' + error.message
+          raise SalvageError, (repair ? 'repair could not be verified: ' : 'Could not preserve visible PDF annotations: ') +
+            error.message
         ensure
           source.release if source
           check.release if check
@@ -293,9 +425,9 @@ module BlueCollarSystems
         # stdout, and only the "Unrecoverable error" summary on stderr.
         # Log both streams in full, line by line, so a rejected helper run is
         # diagnosable from last_import.log without rerunning it.
-        def log_helper_output(run, input)
+        def log_helper_output(run, input, repair = false)
           run ||= {}
-          log_warn('Ghostscript annotation normalization failed: exitstatus=' +
+          log_warn('Ghostscript annotation ' + (repair ? 'repair' : 'normalization') + ' failed: exitstatus=' +
             run[:exitstatus].inspect + ' timed_out=' + (!!run[:timed_out]).to_s +
             ' input=' + File.basename(input.to_s) +
             (run[:error] ? ' error=' + run[:error].to_s : ''))
@@ -307,6 +439,19 @@ module BlueCollarSystems
               text.split(/\r?\n|\r/).each do |line|
                 log_warn('Ghostscript ' + label + ': ' + line) unless line.strip.empty?
               end
+            end
+          end
+          nil
+        rescue StandardError
+          nil
+        end
+
+        # K9: what Ghostscript said while repairing a damaged file, line by
+        # line, so the import log shows what it had to fix.
+        def log_repair_notes(run)
+          [[:stderr, 'stderr'], [:stdout, 'stdout']].each do |key, label|
+            helper_text(run[key]).split(/\r?\n|\r/).each do |line|
+              log_warn('Ghostscript repair ' + label + ': ' + line) unless line.strip.empty?
             end
           end
           nil

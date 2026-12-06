@@ -115,6 +115,7 @@ jobs:
           ruby test/pdf_salvage_memo_integrity_test.rb
           ruby test/pdf_salvage_screen_recovery_test.rb
           ruby test/pdf_salvage_repair_warning_test.rb
+          ruby test/pdf_salvage_ghostscript_repair_test.rb
           ruby test/salvage_refusal_report_test.rb
           ruby test/logger_isolation_test.rb
           ruby test/logger_buffer_test.rb
@@ -296,6 +297,8 @@ jobs:
           ruby test/item_raster_display_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/pdf_navigation_link_appearance_test.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ruby test/pdf_salvage_ghostscript_repair_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/source_round_annotation_ink_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
