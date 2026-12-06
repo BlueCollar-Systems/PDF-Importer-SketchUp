@@ -151,7 +151,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "${{ needs.release-plan.outputs.build_ref }}"
       - name: Install exact-Ruby source build prerequisites
         run: sudo apt-get update && sudo apt-get install -y build-essential curl
-      - name: Exact Ruby 2.2.4-p230 parse gate â€” every shipped extension file
+      - name: Exact Ruby 2.2.4-p230 parse gate — every shipped extension file
         run: bash tools/run_ruby22_exact_source.sh --parse
 
   source-only-build-windows:
@@ -554,7 +554,7 @@ jobs:
               --tag "$TAG" \
               --target "$RELEASE_TARGET" \
               --expected-release-id "$RELEASE_ID" \
-              --title "$TAG â€” PDF Vector Importer for SketchUp" \
+              --title "$TAG — PDF Vector Importer for SketchUp" \
               --notes-file "$RELEASE_NOTES" \
               --latest \
               --asset "$RBZ" \
@@ -585,7 +585,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --target "$RELEASE_TARGET" \
-            --title "$TAG â€” PDF Vector Importer for SketchUp" \
+            --title "$TAG — PDF Vector Importer for SketchUp" \
             --notes-file "$RELEASE_NOTES" \
             --latest \
             "${EXPECTED_ID_ARGS[@]}" \
