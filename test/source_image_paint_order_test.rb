@@ -329,18 +329,25 @@ class SourceImagePaintOrderTest < Minitest::Test
       Importer::PngCropper.raw_to_png!(raw,2,2,4,png)
       payload = 'data:image/png;base64,' + Base64.strict_encode64(File.binread(png))
       subject = Subject::Inventory.new(document(IMAGE_USE))
-      allocated = nil
+      allocated = []
       allocator = lambda do |prefix|
-        assert_equal 'bc-image-order-', prefix
-        allocated = Dir.mktmpdir(prefix,parent)
+        # On Windows the decoder helper starts without a window
+        # (HiddenProcess), which keeps its capture files in a SafeTemp
+        # folder of its own.
+        assert_includes ['bc-image-order-','bc-hidden-'], prefix
+        allocated << Dir.mktmpdir(prefix,parent)
+        allocated.last
       end
+      decode_folders = lambda { allocated.count { |path| File.basename(path).start_with?('bc-image-order-') } }
       Importer::SafeTemp.stub(:mktmpdir,allocator) do
         assert_equal true, subject.read_png(payload)[:all_opaque]
-        refute File.exist?(allocated)
+        assert_equal 1, decode_folders.call
+        allocated.each { |path| refute File.exist?(path), path }
         Importer::PngCropper.stub(:prepare_rgba!,lambda { |*_args| raise IOError, 'decode failed' }) do
           assert_raises(IOError) { subject.read_png(payload) }
         end
-        refute File.exist?(allocated)
+        assert_equal 2, decode_folders.call
+        allocated.each { |path| refute File.exist?(path), path }
       end
       assert File.file?(png), 'cleanup must keep the original input'
     end

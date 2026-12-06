@@ -6,6 +6,7 @@
 require 'open3'
 require 'timeout'
 require File.join(File.dirname(__FILE__), 'safe_temp')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -15,6 +16,15 @@ module BlueCollarSystems
       class CaptureWaitError < StandardError; end
 
       # Run an external command safely.
+      #
+      # On Windows the command starts without a window through
+      # HiddenProcess (kernel32 CreateProcessW with CREATE_NO_WINDOW and a
+      # job object). A GUI host such as SketchUp otherwise gives every
+      # console helper its own visible console window, and closing that
+      # window kills the helper. When the hidden launcher cannot start the
+      # command (no Fiddle, not a .exe, ...), nothing has run yet and the
+      # Ruby launchers below are used exactly as before; the log names the
+      # launcher either way.
       #
       # args: Array command + args (no shell).
       # opts:
@@ -45,6 +55,8 @@ module BlueCollarSystems
         end)
           raise ArgumentError, 'env must contain String keys and String or nil values'
         end
+        hidden = run_hidden_capture(cmd, environment, timeout_s, context)
+        return hidden if hidden
         if legacy_bundled_capture?(cmd)
           return run_legacy_bundled_capture(cmd, environment, timeout_s, context)
         end
@@ -318,6 +330,37 @@ module BlueCollarSystems
           :error => failure ? failure.message + (retained ? "; capture files retained at #{directory}" : '') : nil }
       end
       private_class_method :run_legacy_bundled_capture
+
+      # The Windows hidden launch (see HiddenProcess.capture): two capture
+      # files, no pipes, job-object tree kill on timeout, heartbeat pulses
+      # while waiting, exact output bytes, retained capture files when the
+      # helper's exit cannot be verified, and Esc / resume errors raised
+      # again after cleanup. nil when the hidden launcher cannot start cmd.
+      def self.run_hidden_capture(cmd, environment, timeout_s, context)
+        return nil unless HiddenProcess.windows_platform?
+        timeout_s = DEFAULT_TIMEOUT unless timeout_s.finite? && timeout_s > 0.0
+        value = HiddenProcess.capture(
+          cmd, :env => environment, :timeout_s => timeout_s, :context => context,
+               :heartbeat => :external_program, :reap_seconds => LEGACY_REAP_SECONDS,
+               # SketchUp 2017/2018 bundled CLIs always returned ASCII-8BIT.
+               :binary => legacy_bundled_capture?(cmd)
+        )
+        return nil if value.nil?
+        if value[:timed_out]
+          safe_warn(context, "Command timed out after #{timeout_s.round(1)}s: #{cmd.join(' ')}")
+        elsif value[:error]
+          safe_warn(context, "Command failed: #{value[:error]}")
+        elsif !value[:ok]
+          detail = value[:stderr].to_s.strip.lines.first.to_s.strip
+          # Decode only the display copy; the result retains the exact bytes.
+          detail = detail.dup.force_encoding(Encoding::UTF_8).scrub
+          message = "Command failed with exit status #{value[:exitstatus]}"
+          message += " — #{detail}" unless detail.empty?
+          safe_warn(context, message)
+        end
+        value
+      end
+      private_class_method :run_hidden_capture
 
       # true when the child finished within timeout_s.
       def self.wait_for_child(wait_thr, timeout_s)

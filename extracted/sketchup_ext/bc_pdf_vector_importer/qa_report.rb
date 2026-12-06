@@ -8,6 +8,7 @@ require 'digest'
 require 'fileutils'
 require 'time'
 require File.join(File.dirname(__FILE__), 'safe_temp')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 require File.join(File.dirname(__FILE__), 'metadata')
 require File.join(File.dirname(__FILE__), 'model_3d_extruder')
 require File.join(File.dirname(__FILE__), 'model_3d_intent')
@@ -119,7 +120,17 @@ module BlueCollarSystems
         nil
       end
 
+      # Only when the in-process read above is unavailable. On Windows
+      # PowerShell starts without a console window (HiddenProcess); the
+      # backticks stay the fallback when that launcher cannot start it.
       def powershell_working_set_bytes
+        if HiddenProcess.windows_platform?
+          hidden = HiddenProcess.capture3(
+            ['powershell', '-NoProfile', '-Command', "(Get-Process -Id #{Process.pid}).WorkingSet64"],
+            :heartbeat => :import_report, :timeout_s => 60, :context => 'QAReport.process_memory'
+          )
+          return hidden[0].to_s.strip.to_i if hidden
+        end
         command = "powershell -NoProfile -Command \"(Get-Process -Id #{Process.pid}).WorkingSet64\""
         # PowerShell takes a second or two to start; during an import the
         # wait keeps SketchUp's window answering Windows.
