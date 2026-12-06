@@ -140,6 +140,7 @@ jobs:
           ruby test/ghostscript_runtime_resolver_test.rb
           ruby test/command_runner_environment_test.rb
           ruby test/command_runner_legacy_capture_test.rb
+          ruby test/hidden_process_test.rb
           ruby test/item_raster_page_renderer_test.rb
           ruby test/item_raster_source_bounds_test.rb
           ruby test/source_fill_only_paint_test.rb
@@ -279,6 +280,8 @@ jobs:
           ruby test/command_runner_environment_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/command_runner_legacy_capture_test.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ruby test/hidden_process_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/item_raster_page_renderer_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
