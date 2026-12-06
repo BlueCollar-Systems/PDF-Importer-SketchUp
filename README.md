@@ -3,7 +3,7 @@
 **BUILT. NOT BOUGHT.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.7.186-green.svg)]()
+[![Version](https://img.shields.io/badge/Version-3.7.187-green.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-SketchUp%202017%2B-orange.svg)]()
 [![Ruby](https://img.shields.io/badge/Ruby-2.2%2B-red.svg)]()
 
@@ -50,6 +50,12 @@ omitting requested pages. Ranges remain compact until the PDF page count is
 known, so an accidental range such as `1-1000000000` stops before allocating
 millions of page entries. Dialog, headless CLI, batch analysis, and host import
 use the same validation.
+
+### Recent fixes (v3.7.187)
+
+- Masked review stamps retain patterned marks, initials and dates where the source page shows them.
+- SketchUp 2017 preserves thin triangular fills when a real face needs to be built at a larger scale.
+- Quantity-at-spacing dimensions expressed in feet or inches no longer set the drawing scale.
 
 ### Recent fixes (v3.7.185)
 

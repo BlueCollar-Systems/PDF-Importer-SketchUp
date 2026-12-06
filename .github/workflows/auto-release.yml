@@ -20,6 +20,10 @@ on:
         description: 'Publish validated assets after all current work and native checks are complete; false builds only.'
         type: boolean
         default: false
+      tested_rbz_sha256:
+        description: 'Optional SHA-256 of the RBZ tested in SketchUp. Publication stops if the Windows artifact differs.'
+        type: string
+        required: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -293,6 +297,8 @@ jobs:
           path: approved-windows-rbz-download
 
       - name: Verify downloaded Windows RBZ identity
+        env:
+          TESTED_RBZ_SHA256: ${{ inputs.tested_rbz_sha256 }}
         run: |
           set -e
           RBZ_COUNT=$(find approved-windows-rbz-download -maxdepth 1 -type f -name 'SketchUp-PDF-Importer_v*.rbz' | wc -l)
@@ -300,6 +306,10 @@ jobs:
           RBZ=$(find approved-windows-rbz-download -maxdepth 1 -type f -name 'SketchUp-PDF-Importer_v*.rbz')
           ACTUAL_SHA256=$(sha256sum "$RBZ" | cut -d' ' -f1)
           test "$ACTUAL_SHA256" = "${{ needs.source-only-build-windows.outputs.rbz_sha256 }}"
+          if [[ -n "$TESTED_RBZ_SHA256" && "${TESTED_RBZ_SHA256,,}" != "$ACTUAL_SHA256" ]]; then
+            echo "::error::The Windows release artifact differs from the RBZ tested in SketchUp."
+            exit 1
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v6

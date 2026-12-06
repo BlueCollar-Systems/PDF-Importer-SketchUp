@@ -257,7 +257,7 @@ module BlueCollarSystems
       # Private Ghostscript input for the picture display check in
       # EmbeddedImageExtractor#build_opaque_displays! (design: Codex). For
       # each picture an incremental update appends two pages on the picture's
-      # own pixel grid (1 pt = 1 sample): the picture alone, then the whole
+      # own pixel grid (1 pt = 1 sample): the picture with its bound Forms, then the whole
       # original page mapped onto that grid and clipped by the page's
       # MediaBox and CropBox, which a viewer always applies. Both pages paint
       # the original image object with its own soft mask and colour space,
@@ -298,9 +298,21 @@ module BlueCollarSystems
           page_dict = to_dict(resolve_object(@pages[page_number - 1]))
           raise 'display check page dictionary is unavailable' unless page_dict
           box = ['0', '0', width.to_s, height.to_s]
-          alone = add.call(stream.call("#{width} 0 0 #{height} 0 0 cm /BCImg Do\n"))
+          xobjects = { '/BCImg' => image_ref }
+          paint = "q #{width} 0 0 #{height} 0 0 cm /BCImg Do Q\n"
+          Array(check[:overlays]).each_with_index do |mark, index|
+            ref = mark.fetch(:ref)
+            raise 'invalid overlaid Form reference' unless ref.is_a?(String) && ref =~ /\A\d+\s+\d+\s+R\z/
+            transform = mark.fetch(:matrix)
+            raise 'invalid overlaid Form matrix' unless transform.is_a?(Array) && transform.length == 6 &&
+              transform.all? { |number| number.is_a?(Numeric) && number.to_f.finite? }
+            name = "/BCMark#{index}"
+            xobjects[name] = ref
+            paint << "q #{display_check_numbers(transform)} cm #{name} Do Q\n"
+          end
+          alone = add.call(stream.call(paint))
           kids << add.call({ '/Type' => '/Page', '/Parent' => tree, '/MediaBox' => box,
-                             '/Resources' => { '/XObject' => { '/BCImg' => image_ref } }, '/Contents' => alone })
+                             '/Resources' => { '/XObject' => xobjects }, '/Contents' => alone })
           setup = display_check_numbers(matrix) + " cm\n"
           ['/MediaBox', '/CropBox'].each do |key|
             value = find_inherited(page_dict, key)
