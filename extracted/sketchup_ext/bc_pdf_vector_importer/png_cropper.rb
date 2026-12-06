@@ -5,6 +5,7 @@ require 'digest'
 require 'json'
 require 'open3'
 require File.join(File.dirname(__FILE__), 'representation_fidelity')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -21,11 +22,16 @@ module BlueCollarSystems
       module_function
 
       # The native decoder runs as a child process; during an import the
-      # wait keeps SketchUp's window answering Windows.
+      # wait keeps SketchUp's window answering Windows. On Windows it starts
+      # without a console window (HiddenProcess); Open3 is the fallback.
       def capture_helper(command)
         if defined?(ImportRunControl) &&
            ImportRunControl.respond_to?(:capture3_with_heartbeat)
           return ImportRunControl.capture3_with_heartbeat(*command)
+        end
+        if HiddenProcess.windows_platform?
+          hidden = HiddenProcess.capture3(command, :context => 'PngCropper')
+          return hidden if hidden
         end
         Open3.capture3(*command)
       end

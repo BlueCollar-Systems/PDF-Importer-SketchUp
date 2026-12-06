@@ -21,6 +21,7 @@ require 'open3'
 require 'digest'
 require File.join(File.dirname(__FILE__), 'safe_temp')
 require File.join(File.dirname(__FILE__), 'poppler_result_validator')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -470,7 +471,14 @@ module BlueCollarSystems
           }
         end
 
+        # Only when CommandRunner is not loaded. On Windows the helper
+        # starts without a console window (HiddenProcess, same result
+        # shape); Open3 is the fallback.
         def fallback_run_pdftocairo(args)
+          if HiddenProcess.windows_platform?
+            hidden = HiddenProcess.capture(args, :context => 'PdfSalvage.fallback')
+            return hidden if hidden
+          end
           stdout, stderr, status = Open3.capture3(*args)
           ok = status && status.respond_to?(:success?) && status.success?
           {
