@@ -490,7 +490,9 @@ class HiddenProcessTest < Minitest::Test
       assert_equal ['d', true], [out, status.success?]
       assert_equal 'e', IMP::PdfSalvage.send(:fallback_run_pdftocairo, ruby_child("STDOUT.write('e')"))[:stdout]
       assert_operator IMP::QAReport.powershell_working_set_bytes, :>, 1024 * 1024
-      assert_match(/cmd\.exe\z/i, IMP::DependencyResolver.send(:path_lookup, 'cmd'))
+      # The importer always looks up names with .exe on Windows. A bare 'cmd'
+      # can match a cmd script from MSYS2 first on a CI runner's PATH.
+      assert_match(/[\\\/]cmd\.exe\z/i, IMP::DependencyResolver.send(:path_lookup, 'cmd.exe'))
       render = IMP::ItemRasterPageRenderer::BackgroundRender.new(ruby_child("STDOUT.write('f')"), nil, @parent, 60)
       assert_equal 'f', render.wait![:stdout]
     end
