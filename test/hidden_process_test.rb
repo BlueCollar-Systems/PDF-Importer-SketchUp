@@ -207,9 +207,12 @@ class HiddenProcessTest < Minitest::Test
     assert_equal((0..255).to_a.pack('C*') * 4096, value[:stdout])
     assert_equal [13, 10, 0, 255, 10].pack('C*'), value[:stderr]
     assert_equal Encoding::BINARY, value[:stdout].encoding
-    text = HP.capture(ruby_child("STDOUT.binmode; STDOUT.write([0xc3, 0xa9, 13, 10].pack('C*'))"))
-    assert_equal [0xc3, 0xa9, 13, 10].pack('C*'), text[:stdout].dup.force_encoding(Encoding::BINARY)
+    text = HP.capture(ruby_child("STDOUT.binmode; STDOUT.write([0xc3, 0xa9, 13, 10, 0x61, 13, 0x62].pack('C*'))"))
+    assert_equal [0xc3, 0xa9, 10, 0x61, 10, 0x62].pack('C*'), text[:stdout].dup.force_encoding(Encoding::BINARY),
+                 'text output gets the newlines Open3 gave (CRLF and lone CR become LF)'
     assert_equal Encoding::UTF_8, text[:stdout].encoding, 'valid UTF-8 is tagged UTF-8 as Open3 did'
+    out, _err, _status = HP.capture3(ruby_child("STDOUT.binmode; STDOUT.write([0x61, 13, 10, 0x62, 13, 0x63].pack('C*'))"))
+    assert_equal "a\nb\nc", out.dup.force_encoding(Encoding::BINARY)
     broken = HP.capture(ruby_child("STDOUT.binmode; STDOUT.write([0xff, 0xfe].pack('C*'))"))
     assert_equal Encoding::BINARY, broken[:stdout].encoding, 'invalid UTF-8 stays binary'
     assert_empty capture_dirs

@@ -122,6 +122,7 @@ module BlueCollarSystems
 
       WIDE_NUL = "\0\0".dup.force_encoding(Encoding::BINARY).freeze
       CRLF = "\r\n".dup.force_encoding(Encoding::BINARY).freeze
+      CR = "\r".dup.force_encoding(Encoding::BINARY).freeze
       LF = "\n".dup.force_encoding(Encoding::BINARY).freeze
 
       # What Open3.capture3 hands back as a status.
@@ -797,15 +798,23 @@ module BlueCollarSystems
         end
       end
 
-      # Exact bytes. binary: always ASCII-8BIT (what the SketchUp 2017/2018
-      # file capture always returned); otherwise UTF-8 when the bytes are
-      # valid UTF-8 (what Open3 handed callers on SketchUp 2019+), else
-      # ASCII-8BIT so text matching never meets an invalid string.
+      # binary: the exact bytes, always ASCII-8BIT (what the SketchUp
+      # 2017/2018 file capture always returned). Otherwise the newlines
+      # Open3 handed callers on SketchUp 2019+: Ruby reads Windows pipes in
+      # text mode, where CRLF and a lone CR both become LF (checked on Ruby
+      # 2.2.4 and 3.4), so callers keep seeing the text they parsed before.
+      # That text is UTF-8 when valid, else ASCII-8BIT so text matching
+      # never meets an invalid string.
       def self.tag_output(bytes, binary)
         text = bytes.to_s.dup.force_encoding(Encoding::BINARY)
         return text if binary
+        text = universal_newlines(text)
         utf8 = text.dup.force_encoding(Encoding::UTF_8)
         utf8.valid_encoding? ? utf8 : text
+      end
+
+      def self.universal_newlines(bytes)
+        bytes.to_s.dup.force_encoding(Encoding::BINARY).gsub(CRLF, LF).gsub(CR, LF)
       end
 
       def self.remove_capture(directory, paths)
@@ -959,8 +968,8 @@ module BlueCollarSystems
 
       # Open3.capture3 without a window: [stdout, stderr, status], or nil when
       # the hidden launcher cannot start this command (use Open3 then). Like
-      # Open3 on Windows, the streams are read in text mode: CRLF becomes LF
-      # and the strings carry Encoding.default_external. A helper that ran
+      # Open3 on Windows, the streams are read in text mode: CRLF and a lone
+      # CR become LF and the strings carry Encoding.default_external. A helper that ran
       # but whose result cannot be trusted raises CaptureError. Only a plain
       # argv is accepted; an env Hash or Open3 options go to Open3.
       def self.capture3(cmd, options = {})
@@ -980,9 +989,7 @@ module BlueCollarSystems
       end
 
       def self.text_mode(bytes)
-        text = bytes.to_s.dup.force_encoding(Encoding::BINARY)
-        text = text.gsub(CRLF, LF)
-        text.force_encoding(Encoding.default_external)
+        universal_newlines(bytes).force_encoding(Encoding.default_external)
       end
     end
   end
