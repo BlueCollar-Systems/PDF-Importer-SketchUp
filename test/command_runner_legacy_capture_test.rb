@@ -8,6 +8,7 @@ class CommandRunnerLegacyCaptureTest < Minitest::Test
   Subject = BlueCollarSystems::PDFVectorImporter::CommandRunner
   Temp = BlueCollarSystems::PDFVectorImporter::SafeTemp
   Control = BlueCollarSystems::PDFVectorImporter::ImportRunControl
+  Hidden = BlueCollarSystems::PDFVectorImporter::HiddenProcess
 
   def setup
     @parent = Dir.mktmpdir('legacy-command-test-')
@@ -25,9 +26,19 @@ class CommandRunnerLegacyCaptureTest < Minitest::Test
     end
   end
 
+  # These tests cover the Ruby 2.2 Process.spawn file capture, which on
+  # Windows is now the fallback behind the hidden kernel32 launcher
+  # (hidden_process_test.rb covers that one), so the hidden launcher is
+  # switched off here.
+  def with_ruby_launcher(&block)
+    Hidden.stub(:available?, false, &block)
+  end
+
   def run_child(code, args = [], opts = {})
-    Subject.stub(:legacy_bundled_capture?, true) do
-      Subject.run([RbConfig.ruby, '--disable-gems', '-e', code] + args, opts)
+    with_ruby_launcher do
+      Subject.stub(:legacy_bundled_capture?, true) do
+        Subject.run([RbConfig.ruby, '--disable-gems', '-e', code] + args, opts)
+      end
     end
   end
 
@@ -106,8 +117,10 @@ class CommandRunnerLegacyCaptureTest < Minitest::Test
   end
 
   def test_launch_failure_leaves_no_capture_files
-    value = Subject.stub(:legacy_bundled_capture?, true) do
-      Subject.run([File.join(@parent, 'missing-native-helper.exe'), '-v'])
+    value = with_ruby_launcher do
+      Subject.stub(:legacy_bundled_capture?, true) do
+        Subject.run([File.join(@parent, 'missing-native-helper.exe'), '-v'])
+      end
     end
     refute value[:ok]
     assert value[:error]

@@ -4,6 +4,7 @@
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
 require File.join(File.dirname(__FILE__), 'command_runner')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 require 'digest'
 require 'json'
 
@@ -724,9 +725,16 @@ module BlueCollarSystems
           nil
         end
 
+        # On Windows `where` starts without a console window (HiddenProcess,
+        # argv form, no shell); the backticks stay the fallback when that
+        # launcher cannot start it.
         def path_lookup(exe_name)
           if windows?
-            r = `where #{exe_name} 2>NUL`.strip
+            hidden = HiddenProcess.capture3(
+              ['where', exe_name.to_s], :timeout_s => 30,
+                                       :context => 'DependencyResolver.path_lookup'
+            )
+            r = hidden ? hidden[0].to_s.strip : `where #{exe_name} 2>NUL`.strip
           else
             r = `which #{exe_name} 2>/dev/null`.strip
           end

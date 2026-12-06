@@ -1,6 +1,7 @@
 # Transparent whole-page rendering for native item Images. Ruby 2.2 compatible.
 require 'digest'
 require File.join(File.dirname(__FILE__), 'representation_fidelity')
+require File.join(File.dirname(__FILE__), 'hidden_process')
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -124,11 +125,17 @@ module BlueCollarSystems
       # of pipes, so nothing has to read while the import is busy. #result
       # answers in CommandRunner.run's shape, so validate_result! decides
       # exactly as before. #stop! ends the child (Esc, timeout, cleanup).
+      #
+      # On Windows the child starts through HiddenProcess: no console window
+      # (closing one used to kill this render), and #stop! ends Ghostscript
+      # and anything it started through its job object, with no taskkill
+      # console. Process.spawn stays the fallback when that launcher cannot
+      # start the command; #launcher says which one ran.
       class BackgroundRender
         POLL_SECONDS = 0.05
         STOP_WAIT_SECONDS = 5.0
 
-        attr_reader :pid, :timeout_s, :stdout_path, :stderr_path
+        attr_reader :pid, :timeout_s, :stdout_path, :stderr_path, :launcher
 
         def self.monotonic
           Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -147,6 +154,13 @@ module BlueCollarSystems
           @killed = false
           @error = nil
           @started_at = self.class.monotonic
+          @hidden = start_hidden(cmd, environment)
+          if @hidden
+            @pid = @hidden.pid
+            @launcher = HiddenProcess::LAUNCHER
+            return
+          end
+          @launcher = HiddenProcess::RUBY_LAUNCHER
           spawn_args = environment.nil? ? cmd : [environment] + cmd
           @pid = Process.spawn(
             *spawn_args,
@@ -163,6 +177,7 @@ module BlueCollarSystems
         # Non-blocking: true once the child has exited and been reaped.
         def finished?
           return true if @status || @stopped
+          return hidden_finished? if @hidden
           reaped = Process.wait(@pid, Process::WNOHANG)
           @status = $? if reaped
           !@status.nil?
@@ -208,6 +223,7 @@ module BlueCollarSystems
           # render is never a successful one.
           @killed = true
           @error ||= 'background render was stopped before it finished'
+          return stop_hidden! if @hidden
           begin
             Process.kill('KILL', @pid)
           rescue StandardError
@@ -236,6 +252,53 @@ module BlueCollarSystems
         end
 
         private
+
+        # nil when the hidden launcher cannot start the command (nothing ran).
+        def start_hidden(cmd, environment)
+          return nil unless HiddenProcess.windows_platform?
+          child = HiddenProcess.start(
+            cmd, :env => environment, :stdout_path => @stdout_path,
+                 :stderr_path => @stderr_path, :truncate => true
+          )
+          HiddenProcess.record_launch(:hidden, 'Raster.item_page.background', child.job_note)
+          child
+        rescue StandardError => error
+          HiddenProcess.record_launch(:fallback, 'Raster.item_page.background', error.message)
+          nil
+        end
+
+        def hidden_finished?
+          return false unless @hidden.wait(0)
+          # Programs Ghostscript left running are ended before the logs are read.
+          @hidden.settle!(STOP_WAIT_SECONDS)
+          @status = HiddenProcess::Status.new(@hidden.exit_code, @pid)
+          @hidden.close
+          true
+        rescue HiddenProcess::WaitError => error
+          @stopped = true
+          @error ||= "background render exit could not be read: #{error.message}"
+          @hidden.close
+          true
+        end
+
+        # Ends Ghostscript and everything it started (its job) and waits,
+        # bounded, for that to be verified. Closing the job handle afterwards
+        # ends anything still left.
+        def stop_hidden!
+          begin
+            @hidden.terminate!
+            if @hidden.settle!(STOP_WAIT_SECONDS)
+              @status = HiddenProcess::Status.new(@hidden.exit_code, @pid)
+            else
+              @error += '; its exit could not be verified within the stop wait'
+            end
+          rescue StandardError => error
+            @error += "; its exit could not be verified: #{error.message}"
+          end
+          @hidden.close
+          @stopped = true
+          true
+        end
 
         def reaped_within?(seconds)
           deadline = self.class.monotonic + seconds

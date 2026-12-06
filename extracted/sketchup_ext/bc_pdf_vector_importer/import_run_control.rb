@@ -4,6 +4,7 @@
 
 require 'digest'
 require 'json'
+require File.join(File.dirname(__FILE__), 'hidden_process')
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -581,8 +582,17 @@ module BlueCollarSystems
       end
 
       # Open3.capture3 that keeps the window answering while the child
-      # runs. Same return value and exceptions as Open3.capture3.
+      # runs. Same return value and exceptions as Open3.capture3. On Windows
+      # the child starts without a console window (HiddenProcess.capture3,
+      # same text-mode streams as Open3); Open3 stays the fallback.
       def self.capture3_with_heartbeat(*command)
+        if HiddenProcess.windows_platform?
+          hidden = HiddenProcess.capture3(
+            command, :heartbeat => :external_program,
+                     :context => 'ImportRunControl.capture3_with_heartbeat'
+          )
+          return hidden if hidden
+        end
         require 'open3'
         return Open3.capture3(*command) if @active_heartbeat.nil?
         worker = Thread.new { Open3.capture3(*command) }
