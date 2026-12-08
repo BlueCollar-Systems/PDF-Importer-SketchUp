@@ -61,7 +61,7 @@ module BlueCollarSystems
       ) do
         # PDF fill operators close for the face only. Stroke operators
         # b/b*/s/h set :closed; B/B* set this and leave the stroke open.
-        attr_accessor :fill_closed, :source_collinear
+        attr_accessor :fill_closed, :source_collinear, :source_point_stroke
       end
 
       Segment = Struct.new(
@@ -1337,10 +1337,25 @@ module BlueCollarSystems
         false
       end
 
+      # An open moveto alone has no cap. Check the original decimals before
+      # a CTM or Float conversion can collapse a short nonzero interval.
+      def source_point_stroke?(closed)
+        vertices = @linear_vertices
+        return false unless vertices && vertices.first && (closed || vertices.length > 1)
+        return false unless @current_segments.all? { |seg| seg.points.all? { |p| p == @current_point } }
+        x, y = vertices.first.map { |value| Rational(value) }
+        vertices.all? { |pair| pair && Rational(pair[0]) == x && Rational(pair[1]) == y }
+      rescue ArgumentError, ZeroDivisionError
+        false
+      end
+
       def finish_subpath(closed = false, fill_closed = closed)
         if @current_segments && @current_segments.length > 0
           sp = SubPath.new(@current_segments, closed)
-          sp.source_collinear = source_collinear_contour?(@linear_vertices) if @current_path_ctm_proven
+          if @current_path_ctm_proven
+            sp.source_collinear = source_collinear_contour?(@linear_vertices)
+            sp.source_point_stroke = source_point_stroke?(closed)
+          end
           @linear_vertices = nil
           sp.fill_closed = fill_closed ? true : false
           @current_subpaths << sp
@@ -1428,6 +1443,7 @@ module BlueCollarSystems
           end
           built = SubPath.new(new_segments, sp.closed)
           built.source_collinear = sp.source_collinear
+          built.source_point_stroke = sp.source_point_stroke
           built.fill_closed = sp.fill_closed ? true : false
           built
         end

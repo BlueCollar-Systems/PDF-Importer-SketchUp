@@ -139,7 +139,7 @@ module BlueCollarSystems
         clean
       end
 
-      def self.plan(path, points, closed, bounds)
+      def self.plan(path, points, closed, bounds, point_stroke = false)
         raise Unsupported, bounds[:unsupported] if bounds.is_a?(Hash) && bounds[:unsupported]
         raise Unsupported, 'stroke style/opacity is unproven or translucent' unless
           path.source_stroke_style_proven == true && path.source_stroke_opacity == 1.0
@@ -147,7 +147,7 @@ module BlueCollarSystems
           path.respond_to?(:source_stroke_solid_color_proven) && path.source_stroke_solid_color_proven == true
         raise Unsupported, 'path construction CTM is unproven' unless
           path.respond_to?(:source_stroke_ctm_proven) && path.source_stroke_ctm_proven == true
-        raise Unsupported, 'combined fill/stroke paint is outside this bounded footprint route' if path.fill
+        raise Unsupported, 'combined fill/stroke paint is outside this bounded footprint route' if path.fill && !point_stroke
         width=path.line_width
         raise Unsupported, 'zero-width hairline is device-dependent' if width == 0
         raise Unsupported, 'invalid source width' unless finite_number?(width) && width > 0
@@ -173,8 +173,13 @@ module BlueCollarSystems
         end
         clean.pop if closed && clean.length > 1 && clean.first == clean.last
         raise Unsupported, 'centerline point budget exceeded' if clean.length > MAX_POINTS
-        raise Unsupported, 'degenerate source centerline' if clean.length < (closed ? 3 : 2)
-        raise Unsupported, 'open multisegment stroke requires general join/overlap composition' if !closed && clean.length != 2
+        if point_stroke
+          raise Unsupported, 'source point disagrees with transformed centerline' unless clean.length == 1
+        elsif clean.length < (closed ? 3 : 2)
+          raise Unsupported, 'degenerate source centerline'
+        elsif !closed && clean.length != 2
+          raise Unsupported, 'open multisegment stroke requires general join/overlap composition'
+        end
         origin=clean.first
         # Invert deltas exactly; translation and nonuniform/reflected CTMs must
         # never be replaced by one averaged width scale.
@@ -183,7 +188,7 @@ module BlueCollarSystems
           [(d*dx-c*dy)/determinant,(-b*dx+a*dy)/determinant]
         end
         user.reverse! if closed && area2(user) < 0
-        edges=(closed ? user+[user.first] : user).each_cons(2).map do |p,q|
+        edges=(closed && !point_stroke ? user+[user.first] : user).each_cons(2).map do |p,q|
           direction=sub(q,p)
           length=Math.sqrt(direction[0]**2+direction[1]**2)
           raise Unsupported, 'degenerate source segment' unless length.finite? && length > 0
@@ -192,7 +197,11 @@ module BlueCollarSystems
         end
         half=width.to_r/2
         polygons=[]
-        if closed
+        if point_stroke
+          # ISO 32000-1 8.5.3.2. A round cap at one point paints a disk
+          # in user space. The CTM and clipping below also apply to its rim.
+          polygons << arc([0,0], [half,0], 2*Math::PI)[0...-1] if path.line_cap == 1
+        elsif closed
           raise Unsupported, 'nonconvex/reversing closed stroke needs general offset composition' unless
             edges.each_index.all? { |i| cross(edges[i-1][:direction],edges[i][:direction]) > 0 } &&
               edges.all? { |edge| user.all? { |point| cross(edge[:direction],sub(point,edge[:start])) >= 0 } }
@@ -327,7 +336,13 @@ module BlueCollarSystems
           p=mapper.call(point[0].to_f,point[1].to_f)
           Geom::Point3d.new(p.x*scale,p.y*scale,0.0)
         end
-        source << source.first if specification[:closed]
+        if source.length == 1
+          vertex = centerline.entities.add_cpoint(source.first)
+          fail_contract('native source point moved') unless vertex && vertex.valid? &&
+            vertex.position.to_a.map(&:to_f) == source.first.to_a.map(&:to_f)
+        elsif specification[:closed]
+          source << source.first
+        end
         source.each_cons(2) do |p,q|
           edge=centerline.entities.add_line(p,q)
           fail_contract('native editable source centerline is missing') unless edge && edge.valid?

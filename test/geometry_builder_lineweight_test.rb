@@ -62,6 +62,50 @@ class GeometryBuilderLineweightTest < Minitest::Test
     assert_equal 0,result[:faces]
     assert_equal false,result[:geometry_staging][:stroke_footprints][:all_source_widths_represented]
   end
+
+  def test_ignore_delivers_the_exact_round_dot_and_keeps_ordinary_lines_editable
+    stream = '4 w 1 J 20 25 m 20 25 l S 1 J 25 30 m S ' \
+             '0 J 30 35 m 30 35 l S 2 J 35 40 m 35 40 l S ' \
+             '1 J 40 45 m 60 45 l S'
+    model,result,plans = build(stream,'Ignore',true)
+    assert_equal 1,plans.length
+    assert_equal [[20,25]],plans.first[:centerline]
+    assert_equal 1,result[:faces]
+    assert_equal 1,model.active_entities.to_a.grep(GeometryBuilderStagingTest::Edge).size
+  end
+
+  def test_a_dot_does_not_authorize_an_incomplete_neighboring_stroke
+    model=Model.new
+    model.active_entities.define_singleton_method(:add_edges) do |points|
+      [add_line(points[0],points[1]),nil]
+    end
+    paths=IMP::ContentStreamParser.new(['1 J 4 w 20 25 m 20 25 l S 30 40 m 40 40 l 50 40 l S'],nil).parse
+    builder=Subject.new(model,paths,[],[0,0,100,80],
+      :group_per_page=>false,:detect_arcs=>false,:lineweight_mode=>'Ignore')
+    plans=[]
+    capture=lambda do |_owner,plan,*_args|
+      plans << plan
+      {:group=>Object.new,:face_count=>1,:edge_count=>96}
+    end
+    error=assert_raises(Subject::StrokeBatchFailure) do
+      IMP::VectorStrokeFootprint.stub(:build!,capture) { builder.build }
+    end
+    assert_match(/omitted a nonzero/,error.message)
+    assert_equal [[[20,25]]],plans.map { |item| item[:centerline] }
+  end
+
+  def test_an_unrepresentable_dot_prevents_page_certification_with_source_location
+    [
+      ['0 w', /hairline/],
+      ['4 w [3 2] 0 d', /dash/],
+      ['4 w /Pattern CS /P0 SCN', /solid stroke color/]
+    ].each do |style,reason|
+      stream = "2 w 40 45 m 60 45 l S q 1 J #{style} 15 15 m 20 25 m 20 25 l S Q"
+      error = assert_raises(Subject::StrokeBatchFailure) { build(stream,'Ignore',true) }
+      assert_match(/page 1, path 1, subpath 1/,error.message)
+      assert_match(reason,error.message)
+    end
+  end
   def test_unsupported_selected_styles_retain_editable_centerlines_with_reason_and_false_coverage
     ['0 w 10 20 m 30 20 l S','[2 1] 0 d 2 w 10 20 m 30 20 l S',
      '2 w 10 20 m 30 20 l 30 30 l S'].each do |stream|

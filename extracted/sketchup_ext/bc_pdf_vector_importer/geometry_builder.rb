@@ -350,6 +350,17 @@ module BlueCollarSystems
             end
 
             fill_points = su_points
+            if should_stroke && subpath.respond_to?(:source_point_stroke) && subpath.source_point_stroke
+              # A zero-length centerline cannot be passed to add_edges. Its
+              # round cap can still be the only visible ink on the page.
+              mapper = lambda { |x,y| pdf_to_su(x,y,page_origin_x,page_origin_y) }
+              build_point_stroke!(stroke_owner, path, path_idx, subpath_index, points_list,
+                                  stroke_bounds, mapper, stroke_style[:material], path_layer)
+              if should_fill && subpath_filled?(subpath)
+                draw_source_fill(staged_geometry_target(fill_dest, path_idx), fill_points, path, path_idx, subpath_index, path_layer, path.fill_color, true)
+              end
+              next
+            end
             su_points = remove_consecutive_duplicates(su_points)
             next if su_points.length < 2 && !should_fill
             draw_dest = staged_geometry_target(dest, path_idx)
@@ -4404,6 +4415,25 @@ module BlueCollarSystems
         true
       end
 
+      def build_point_stroke!(owner, path, path_index, subpath_index, points, bounds, mapper, material, layer)
+        return if [0, 2].include?(path.line_cap)
+        source = "page #{@page_number}, path #{path_index}, subpath #{subpath_index}"
+        raise StrokeBatchFailure, "#{source}: unknown cap on a zero-length stroke" unless path.line_cap == 1
+        begin
+          plan = VectorStrokeFootprint.plan(path, points, path.subpaths[subpath_index].closed, bounds, true)
+        rescue VectorStrokeFootprint::Unsupported => error
+          # The cap is the entire painted mark. There is no editable edge to
+          # fall back to, so this page cannot be certified for resume.
+          raise StrokeBatchFailure, "#{source}: cannot deliver round point stroke: #{error.message}"
+        end
+        plan[:source_page] = @page_number
+        plan[:source_path_index] = path_index
+        plan[:source_paint_order] = path.source_paint_order
+        built = VectorStrokeFootprint.build!(owner, plan, mapper, material, layer)
+        @face_count += built[:face_count]
+        @edge_count += built[:edge_count]
+      end
+
       def build_source_width_stroke!(entities,path,path_index,layer,style,bounds,origin_x,origin_y)
         return false unless @lineweight_mode == 'Preserve visually'
         if footprint_expansion_blocked?
@@ -4427,7 +4457,8 @@ module BlueCollarSystems
         begin
           plans=path.subpaths.map do |subpath|
             sampled=VectorStrokeFootprint.flatten_subpath(path,subpath)
-            VectorStrokeFootprint.plan(path,sampled[:points],subpath.closed,bounds).merge(
+            point_stroke = subpath.respond_to?(:source_point_stroke) && subpath.source_point_stroke
+            VectorStrokeFootprint.plan(path,sampled[:points],subpath.closed,bounds,point_stroke).merge(
               :curve_sampled=>sampled[:curve_sampled],
               :source_curve_tolerance_pdf_points=>sampled[:source_curve_tolerance_pdf_points],
               :source_page=>@page_number,:source_path_index=>path_index,
