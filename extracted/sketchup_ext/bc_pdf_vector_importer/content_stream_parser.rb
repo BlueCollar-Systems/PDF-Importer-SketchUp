@@ -46,7 +46,7 @@ module BlueCollarSystems
       )
       VectorPath.class_eval do
         attr_accessor :source_paint_order, :source_fill_opacity,
-                      :source_stroke_opacity, :source_clip_clear,
+                      :source_stroke_opacity, :source_clip_clear, :source_fill_clip, :source_visibility_covers,
                       :source_miter_limit, :source_stroke_style_proven, :source_stroke_clip,
                       :source_stroke_ctm_proven, :source_stroke_solid_color_proven,
                       :fill_rule
@@ -474,11 +474,41 @@ module BlueCollarSystems
           raw = parser.resolve_object(dictionary['/BM'])
           blend = raw == '/Normal' || raw == '/Compatible'
         end
-        # Ordinary rendering does not resolve these ExtGState stroke settings.
-        # Mark the optional late-overlay proof unsafe instead of guessing them.
+        # Carry well-formed stroke parameters through the same graphics-state stack as w/J/j/M/d.
         style = ['/LW', '/LC', '/LJ', '/ML', '/D'].any? { |key| dictionary.key?(key) } ? false : :preserve
-        { :alpha => alphas['/ca'], :stroke_alpha => alphas['/CA'],
+        effect = { :alpha => alphas['/ca'], :stroke_alpha => alphas['/CA'],
           :mask_clear => mask, :blend_normal => blend, :stroke_style_proven => style }
+        if style == false
+          objects = PdfColorSpace::Objects.new(parser)
+          settings = {}
+          valid = true
+          {'/LW'=>:width,'/LC'=>:cap,'/LJ'=>:join,'/ML'=>:miter}.each do |key, field|
+            next unless dictionary.key?(key)
+            value = objects.number(dictionary[key])
+            ok = value && value.finite? && value >= 0
+            ok &&= [0,1,2].include?(value) if [:cap,:join].include?(field)
+            ok &&= value >= 1 if field == :miter
+            valid &&= ok
+            settings[field] = value if ok
+          end
+          if dictionary.key?('/D')
+            spec = objects.array(dictionary['/D'])
+            dash = spec && spec.size == 2 && objects.array(spec[0])
+            phase = dash && objects.number(spec[1])
+            lengths = dash && dash.map { |x| objects.number(x) }
+            if lengths && lengths.all? { |x| x && x.finite? && x >= 0 } &&
+                (lengths.empty? || lengths.any? { |x| x > 0 }) && phase && phase.finite? && phase >= 0
+              settings[:dash] = [lengths, phase]
+            else
+              valid = false
+            end
+          end
+          if valid
+            effect[:stroke_settings] = settings
+            effect[:stroke_style_proven] = :preserve
+          end
+        end
+        effect
       end
 
       # resource_scopes is optional. PDFParser#page_data already attaches the
@@ -984,6 +1014,22 @@ module BlueCollarSystems
           # q/Q still restores the exact previously known/unknown evidence.
           name = operands.reverse.find { |token| token[:type] == :name }
           effect = name && @opacity_effects[name[:value]]
+          if !effect && name && @resource_scope && @pdf_parser
+            # The same gs name can mean different things in a Form and its parent.
+            # The stream already maps byte offsets to their original resource scopes.
+            local = @resource_scope.chain_at(@source_paint_order[1]).first
+            if local && local.key?('/ExtGState')
+              @scoped_effects ||= {}
+              key = [local.object_id, name[:value]]
+              unless @scoped_effects.key?(key)
+                objs = PdfColorSpace::Objects.new(@pdf_parser)
+                states = objs.dict(local['/ExtGState'])
+                entry = states && objs.dict(states[name[:value]])
+                @scoped_effects[key] = self.class.fill_opacity_effect(entry, @pdf_parser)
+              end
+              effect = @scoped_effects[key]
+            end
+          end
           if effect.is_a?(Hash)
             @fill_opacity = effect[:alpha] unless effect[:alpha] == :preserve
             if effect.key?(:stroke_alpha) && effect[:stroke_alpha] != :preserve
@@ -991,6 +1037,13 @@ module BlueCollarSystems
             end
             if effect.key?(:stroke_style_proven) && effect[:stroke_style_proven] != :preserve
               @stroke_style_proven = effect[:stroke_style_proven]
+            end
+            if (settings = effect[:stroke_settings])
+              @line_width = settings[:width] if settings.key?(:width)
+              @line_cap = settings[:cap].to_i if settings.key?(:cap)
+              @line_join = settings[:join].to_i if settings.key?(:join)
+              @miter_limit = settings[:miter] if settings.key?(:miter)
+              @dash_pattern = settings[:dash] if settings.key?(:dash)
             end
             @fill_mask_clear = effect[:mask_clear] unless effect[:mask_clear] == :preserve
             @fill_blend_normal = effect[:blend_normal] unless effect[:blend_normal] == :preserve
@@ -1425,6 +1478,7 @@ module BlueCollarSystems
         path.source_stroke_opacity =
           (@fill_mask_clear == true && @fill_blend_normal == true) ? @stroke_opacity : nil
         path.source_clip_clear = @clip_regions.empty? && !@text_clip_active && !@text_clip_pending
+        path.source_fill_clip = StrokeClipping.snapshot(@clip_regions, @text_clip_active || @text_clip_pending) if fill && !path.source_clip_clear
         path.source_miter_limit = @miter_limit
         path.source_stroke_style_proven = @stroke_style_proven
         path.source_stroke_ctm_proven = @current_path_ctm_proven == true

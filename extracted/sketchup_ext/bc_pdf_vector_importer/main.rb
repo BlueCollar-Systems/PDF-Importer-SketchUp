@@ -6241,6 +6241,9 @@ module BlueCollarSystems
           late_overlays.each { |record| late_ids[record[:path].object_id] = true }
           paths = paths.reject { |source_path| late_ids.key?(source_path.object_id) }
         end
+        if (opts[:import_fills] || force_import_fills_for_page) && VisiblePaint.simple_page?(parser, page_num)
+          paths = VisiblePaint.prepare(paths, media_box)
+        end
         provenance_opts = {
           provenance_bucket: stats[:source_provenance_objects],
           import_session_id: stats[:import_session_id]

@@ -5,6 +5,7 @@
 #
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
+require File.join(File.dirname(__FILE__), 'visible_paint')
 require File.join(File.dirname(__FILE__), 'page_transform')
 require File.join(File.dirname(__FILE__), 'representation_fidelity')
 require File.join(File.dirname(__FILE__), 'import_run_control')
@@ -4662,6 +4663,8 @@ module BlueCollarSystems
         if bounds.is_a?(Hash)
           return record_unresolved_stroke_clip(bounds[:unsupported])
         end
+        exposed = VisiblePaint.segments(path, points, closed, bounds, @map_dashes)
+        return exposed if exposed
         return nil if points.all? { |point| StrokeClipping.inside?(point, bounds) }
         return [] if bounds == :empty # Empty source clip intersection, not absent clip evidence.
         centerlines = StrokeClipping.visible_segments(points, closed, bounds)

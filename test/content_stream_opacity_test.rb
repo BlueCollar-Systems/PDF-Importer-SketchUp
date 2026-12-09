@@ -155,7 +155,8 @@ class ContentStreamOpacityTest < Minitest::Test
     assert_equal [10.0, 1.0, 10.0], paths.map(&:source_miter_limit)
     proof = effects('/Style gs', { '/ExtGState' => { '/Style' => { '/LW' => 2 } } })
     styled = Parser.new(["#{FILL} q /Style gs #{FILL} Q #{FILL}"], nil, {}, proof).parse
-    assert_equal [true, false, true], styled.map(&:source_stroke_style_proven)
+    assert_equal [true, true, true], styled.map(&:source_stroke_style_proven)
+    assert_equal [1, 2, 1], styled.map(&:line_width)
   end
 
   def test_nonpath_paint_barriers_use_the_same_raw_stream_order_and_skip_strings_and_binary_data
