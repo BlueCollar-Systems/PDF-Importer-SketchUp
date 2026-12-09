@@ -719,6 +719,8 @@ Do not assume identical refusal behavior across hosts; compare `fallback.reason`
 
 **Damaged PDFs:** when Poppler has to rebuild a damaged PDF (a broken cross-reference table, trailer or page tree) before the import can read it, the import still goes ahead, and the end-of-import status line, Import Health and the headless CLI (on stderr) say: "This PDF was damaged and had to be repaired, so parts of the drawing may be missing. Check the result against the PDF, or re-save the PDF from the program that made it." The import report records `extra.pdf_repaired: true` and `extra.pdf_repair_note` and counts it as one warning, the same as the FreeCAD, Blender and LibreCAD importers. An intact PDF, a PDF whose only change was annotation normalization, and a PDF with only an owner password (empty open password) show nothing new.
 
+If Ghostscript's strict check then refuses the damaged file (for example a bad `startxref`, a missing cross-reference table, shifted object offsets, junk before `%PDF-` or a broken page tree), the importer no longer refuses it. It retries once with Ghostscript's own repair. If that cannot give back the pages Poppler found with something drawn on them, it imports Poppler's rebuilt copy instead; there, stamps and markups follow their print settings. Either way the import shows the same warning, and `extra.source_lineage.salvage_note` names the route (`repaired PDF with Ghostscript ...` or `repaired PDF from Poppler's rebuilt copy ...`). The import is refused only when neither helper gives back anything to draw. The message then says so and asks for the PDF to be re-saved from the program that made it.
+
 ---
 
 ## Document Profiling
