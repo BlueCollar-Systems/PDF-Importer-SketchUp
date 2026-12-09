@@ -261,6 +261,9 @@ module BlueCollarSystems
           clipped.reverse! if area2(clipped) < 0
           clipped
         end.select { |polygon| polygon.length >= 3 && area2(polygon) > 0 }
+        if path.respond_to?(:source_visibility_covers) && path.source_visibility_covers
+          polygons = VisiblePaint.footprint(polygons, path.source_visibility_covers)
+        end
         # All construction cells must be convex. No host rediscovery, polygon
         # repair or merge tolerance is permission to change the planned boundary.
         polygons.each do |polygon|
