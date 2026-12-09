@@ -7,6 +7,7 @@ module Geom
   class Point3d
     attr_reader :x,:y,:z
     def initialize(x,y,z); @x,@y,@z=x.to_f,y.to_f,z.to_f; end
+    def to_a; [x,y,z]; end
     def transform(t); Point3d.new(x*t.scale,y*t.scale,z*t.scale); end
   end
   class Transformation
@@ -31,7 +32,8 @@ class VectorStrokeFootprintTest < Minitest::Test
   def plan(stream,box=BOX)
     path=parse(stream).first
     sampled=Subject.flatten_subpath(path,path.subpaths.first)
-    Subject.plan(path,sampled[:points],path.subpaths.first.closed,box).merge(sampled)
+    subpath=path.subpaths.first
+    Subject.plan(path,sampled[:points],subpath.closed,box,subpath.source_point_stroke).merge(sampled)
   end
   def paint_area(specification)
     specification[:polygons].inject(0.0) { |sum,loop| sum+Subject.area2(loop).to_f/2 }
@@ -60,6 +62,76 @@ class VectorStrokeFootprintTest < Minitest::Test
     stroke[:polygons].each do |loop|
       assert_equal 0,IMP::SvgRegionBoundary.winding([25.to_r,40.to_r],loop)
     end
+  end
+
+  def test_explicit_point_strokes_paint_only_with_round_caps
+    ['20 25 l S', '20 25 l h S', 'h S', 's', '20 25 l B', 'b'].each do |tail|
+      stream = "4 w 20 25 m #{tail}"
+      stroke = plan('1 J ' + stream)
+      assert_equal [[20,25]],stroke[:centerline],tail
+      assert_equal [18,23,22,27],bounds(stroke),tail
+      assert_in_delta Math::PI * 4,paint_area(stroke),0.01,tail
+      [0,2].each do |cap|
+        assert_empty plan("#{cap} J " + stream)[:polygons],tail
+      end
+    end
+  end
+
+  def test_open_moveto_and_fill_only_closure_do_not_authorize_a_cap
+    ['S','B','B*'].each do |paint|
+      subpath = parse("1 J 4 w 20 25 m #{paint}").first.subpaths.first
+      refute subpath.source_point_stroke,paint
+      refute subpath.closed,paint
+    end
+    ['f','f*'].each do |paint|
+      path = parse("1 J 4 w 20 25 m #{paint}").first
+      assert path.fill,paint
+      refute path.stroke,paint
+    end
+    path = parse('1 J 4 w 20 25 m 30 40 m 30 40 l S').first
+    refute path.subpaths.first.source_point_stroke
+    assert path.subpaths.last.source_point_stroke
+    # An explicit close before the next move still belongs to the same paint
+    # operation. The second subpath has an ordinary round cap at this center.
+    compound = parse('1 J 2 w 20 25 m h 20 25 m 20 18 l S').first
+    assert_equal [true,false],compound.subpaths.map(&:closed)
+    assert compound.subpaths.first.source_point_stroke
+    refute compound.subpaths.last.source_point_stroke
+    assert_equal compound.subpaths.first.segments.first.points.first,
+      compound.subpaths.last.segments.first.points.first
+  end
+
+  def test_exact_decimal_equality_before_conversion_and_transformation
+    assert parse('1 J +20.0 25.00 m 020.000 +25 l S').first.subpaths.first.source_point_stroke
+    near = '1 J 20.00000000000000001 25 m 20.00000000000000002 25 l S'
+    subpath = parse(near).first.subpaths.first
+    assert_equal subpath.segments.last.points.first,subpath.segments.last.points.last
+    refute subpath.source_point_stroke
+    assert_raises(Subject::Unsupported) { plan(near) }
+    # A path returning to its origin still has two genuine source intervals.
+    refute parse('1 J 20 25 m 21 25 l 20 25 l h S').first.subpaths.first.source_point_stroke
+    refute parse('1 J 20 25 m 1 0 0 1 1 0 cm 20 25 l S').first.subpaths.first.source_point_stroke
+  end
+
+  def test_point_cap_transforms_in_form_space_and_clips_its_rim
+    path = parse('1 J 2 w 3 4 m 3 4 l S').first
+    form = IMP::XObjectParser.new(nil).send(:transform_paths,[path],[-2,0,0,3,30,10]).first
+    subpath = form.subpaths.first
+    assert subpath.source_point_stroke
+    sampled = Subject.flatten_subpath(form,subpath)
+    plan_form = lambda do |box|
+      Subject.plan(form,sampled[:points],subpath.closed,box,subpath.source_point_stroke)
+    end
+    ellipse = plan_form.call(BOX)
+    assert_equal [[24,22]],ellipse[:centerline]
+    assert_equal [22,19,26,25],bounds(ellipse)
+    assert_in_delta 6*Math::PI,paint_area(ellipse),0.015
+    # The clip starts strictly outside the center; some of the rim is visible.
+    slice = plan_form.call([25,18,30,26])
+    assert_equal 25,bounds(slice).first
+    assert_equal 26,bounds(slice)[2]
+    assert_in_delta 6*(Math::PI/3 - Math.sqrt(3)/4),paint_area(slice),0.015
+    assert_empty plan_form.call([27,18,30,26])[:polygons]
   end
   def test_round_and_bevel_joins_and_miter_limit_are_geometric_not_native_profiles
     bevel=plan('2 j 2 w 10 20 30 40 re S')
@@ -143,6 +215,9 @@ class VectorStrokeFootprintTest < Minitest::Test
   end
 
   Vertex=Struct.new(:position)
+  ConstructionPoint=Struct.new(:position) do
+    def valid?; true; end
+  end
   Color=Struct.new(:red,:green,:blue)
   Material=Struct.new(:color,:alpha,:texture)
   Loop=Struct.new(:vertices)
@@ -173,6 +248,11 @@ class VectorStrokeFootprintTest < Minitest::Test
     def add_group; g=Group.new(@alter,@ignore_hidden); @items << g; g; end
     def add_face(points); f=Face.new(points,@alter); @items << f; f; end
     def add_line(p,q); e=Edge.new(p,q); @items << e; e; end
+    def add_cpoint(point)
+      item=ConstructionPoint.new(point)
+      @items << item
+      item
+    end
   end
   class Group
     attr_accessor :name,:transformation,:layer
@@ -200,6 +280,19 @@ class VectorStrokeFootprintTest < Minitest::Test
     actual=face.outer_loop.vertices.map { |v| v.position.transform(group.transformation) }
     assert_equal [10.0/72,19.0/72,30.0/72,21.0/72],
       [actual.map(&:x).min,actual.map(&:y).min,actual.map(&:x).max,actual.map(&:y).max]
+  end
+  def test_native_builder_keeps_the_dot_center_as_one_hidden_editable_point
+    owner=Entities.new
+    result=Subject.build!(owner,plan('1 J 4 w 20 25 m 20 25 l S'),
+      lambda { |x,y| Geom::Point3d.new(x/72,y/72,0) },Material.new(Color.new(0,0,0),1.0,nil),:layer)
+    assert_equal 1,result[:face_count]
+    group=result[:group]
+    centerline=group.entities.items.last
+    assert centerline.hidden?
+    assert_equal 1,centerline.entities.items.length
+    point=centerline.entities.items.first
+    assert_instance_of ConstructionPoint,point
+    assert_equal [20.0/72,25.0/72,0],point.position.transform(group.transformation).to_a
   end
   def test_host_coordinate_change_or_ignored_hidden_container_is_terminal_and_cleans_owned_group
     [Entities.new(true),Entities.new(false,true)].each do |owner|

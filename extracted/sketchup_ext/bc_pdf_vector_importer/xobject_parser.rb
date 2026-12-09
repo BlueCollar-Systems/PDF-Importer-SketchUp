@@ -315,6 +315,7 @@ module BlueCollarSystems
             end
             built = ContentStreamParser::SubPath.new(new_segments, sp.closed)
             built.source_collinear = sp.source_collinear
+            built.source_point_stroke = sp.source_point_stroke
             built.fill_closed = true if sp.respond_to?(:fill_closed) && sp.fill_closed
             built
           end
