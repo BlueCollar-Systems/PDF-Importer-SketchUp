@@ -99,6 +99,36 @@ class ItemRasterPageRendererTest < Minitest::Test
     refute_includes error.message, 'secondary launcher failure'
   end
 
+  def test_known_rom_font_loads_report_exact_faces_and_reject_competing_diagnostics
+    Dir.mktmpdir do |dir|
+      png = File.join(dir, 'page.png')
+      File.binwrite(png, 'decoded in page preparation')
+      plan = { :output_path => png }
+      pairs = [%w[ArialMT NimbusSans-Regular], %w[Arial,Bold NimbusSans-Bold],
+               %w[Arial-ItalicMT NimbusSans-Italic], %w[Calibri NimbusSans-Regular],
+               %w[CourierNewPSMT NimbusMonoPS-Regular], %w[CourierNewPS-BoldMT NimbusMonoPS-Bold],
+               %w[CourierNewPS-BoldItalicMT NimbusMonoPS-BoldItalic],
+               %w[TimesNewRoman-Italic NimbusRoman-Italic]]
+      load_font = lambda { |name, program| "Loading font #{name} (or substitute) from %rom%Resource/Font/#{program}" }
+      output = pairs.map { |name, program| load_font.call(name, program) }.join("\r\n")
+      ok = { :ok => true, :exitstatus => 0, :stdout => output,
+             :stderr => [load_font.call(*pairs.first), load_font.call('Courier', 'NimbusMonoPS-Regular')].join("\n") }
+      observed = []
+      assert Subject.validate_result!(ok, plan) { |name, program| observed << [name, program] }
+      assert_equal pairs, observed
+      [load_font.call('Calibri-Bold', 'NimbusSans-Regular'),
+       load_font.call('CourierNewPS-BoldMT', 'NimbusMonoPS-Regular'),
+       load_font.call('UnknownSans', 'NimbusSans-Regular'),
+       load_font.call(*pairs.first).sub('%rom%', '/other/'),
+       "Warning: damaged font repaired", "Error: /invalidfont in --show--"].each do |line|
+        err = assert_raises(ContractError) do
+          Subject.validate_result!(ok.merge(:stderr => line), plan) { flunk 'failed render reported a repair' }
+        end
+        assert_includes err.message, line
+      end
+    end
+  end
+
   def test_failed_renderer_without_error_line_names_a_timeout
     run = { :ok => false, :exitstatus => nil, :timed_out => true,
       :error => 'secondary process cleanup detail', :stdout => '', :stderr => '' }
@@ -187,15 +217,16 @@ class ItemRasterPageRendererTest < Minitest::Test
     previous = {}
     poisoned.each { |key, value| previous[key] = ENV[key]; ENV[key] = value }
     Dir.mktmpdir('rgba-font-fixture') do |folder|
-      ['Helvetica', 'BCSMissingFontFixture'].each do |font|
+      ['Helvetica', 'CourierNewPS-BoldMT', 'BCSMissingFontFixture'].each do |font|
         source, output = File.join(folder, "#{font}.pdf"), File.join(folder, "#{font}.png")
         content = "BT /F1 24 Tf 10 50 Td (Font proof) Tj ET\n"
+        subtype = font == 'CourierNewPS-BoldMT' ? 'TrueType' : 'Type1'
         objects = ['<< /Type /Catalog /Pages 2 0 R >>',
                    '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
                    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] ' \
                    '/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
                    "<< /Length #{content.bytesize} >>\nstream\n#{content}endstream",
-                   "<< /Type /Font /Subtype /Type1 /BaseFont /#{font} >>"]
+                   "<< /Type /Font /Subtype /#{subtype} /BaseFont /#{font} /Encoding /WinAnsiEncoding >>"]
         pdf, offsets = "%PDF-1.4\n".dup, [0]
         objects.each_with_index do |object, index|
           offsets << pdf.bytesize
@@ -208,9 +239,12 @@ class ItemRasterPageRendererTest < Minitest::Test
         File.binwrite(source, pdf)
         plan = Subject.plan(executable, source, 1, 72, output)
         run = importer::CommandRunner.run(plan[:arguments], :timeout_s => 30, :env => plan[:environment])
-        if font == 'Helvetica'
-          assert Subject.validate_result!(run, plan)
-          assert_includes run[:stdout], 'Loading font Helvetica (or substitute) from %rom%Resource/Font/NimbusSans-Regular'
+        if font != 'BCSMissingFontFixture'
+          replacements = []
+          assert Subject.validate_result!(run, plan) { |name, target| replacements << [name, target] }
+          target = font == 'Helvetica' ? 'NimbusSans-Regular' : 'NimbusMonoPS-Bold'
+          assert_includes run[:stdout], "Loading font #{font} (or substitute) from %rom%Resource/Font/#{target}"
+          assert_equal(font == 'Helvetica' ? [] : [[font, target]], replacements)
           # This PDF contains only text. Inherited FILTERTEXT would erase all
           # visible pixels, and inherited GS_DLL would prevent any render.
           assert importer::PngCropper.inspect_pixels!(output)[:visible_pixel_present]

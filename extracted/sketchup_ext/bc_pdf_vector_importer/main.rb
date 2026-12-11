@@ -1783,6 +1783,7 @@ module BlueCollarSystems
       cache = opts[:item_raster_source_bounds_cache] ||= {}
       key = [source_sha, page_num.to_i, media_box, render_box,
              PageTransform.normalize_rotation(rotation)]
+      key << :internal_text if opts[:internal_raster_fonts]
       unless cache.key?(key)
         items = {}
         ([item] + Array(peers)).each do |source|
@@ -1791,11 +1792,23 @@ module BlueCollarSystems
         end
         cache[key] = ItemRasterSourceBounds.prepare(
           svg_document, items.values, media_box, render_box, rotation,
-          page_num, source_sha)
+          page_num, source_sha, opts[:internal_raster_fonts])
         ImportRunControl.heartbeat!(:page_picture)
       end
       sid = RepresentationFidelity.source_span_id(item)
       evidence = cache[key][sid]
+      if opts[:internal_raster_fonts] && !source_text_bbox_complete?(item)
+        reason = evidence && evidence[:reason]
+        unless evidence && evidence[:canonical_box_basis] == 'internal_show_source_glyphs'
+          raise RepresentationFidelity::ContractError,
+                "#{sid}: no verified source glyph bounds for internal Raster text (#{reason || 'missing source evidence'})"
+        end
+        box = ItemRasterSourceBounds.validate!(evidence, :source_span_id => sid,
+          :source_text_sha256 => Digest::SHA256.hexdigest(item.text.to_s),
+          :source_pdf_sha256 => source_sha, :page_number => page_num.to_i)
+        item.bbox_x0, item.bbox_y0, item.bbox_x1, item.bbox_y1 = box
+        return evidence
+      end
       begin
         ItemRasterSourceBounds.validate!(evidence,
           :canonical_source_box => ItemRasterSourceBounds.canonical_box(item, media_box),
@@ -1803,6 +1816,7 @@ module BlueCollarSystems
           :source_text_sha256 => Digest::SHA256.hexdigest(item.text.to_s))
         evidence
       rescue RepresentationFidelity::ContractError
+        raise if opts[:internal_raster_fonts]
         ItemRasterSourceBounds.base(item, media_box, render_box, rotation,
           page_num, source_sha, 'source_bounds_cache_item_mismatch')
       end
@@ -5382,6 +5396,7 @@ module BlueCollarSystems
                 inline_image_vector_retentions: [],
                 inline_image_composites: [],
                 raster_fallback_used: false }
+      stats[:raster_font_substitutions] = opts[:raster_font_substitutions] = []
       record_source_lineage!(
         stats, source_input_path, path, salvage_note, opts
       )
@@ -5720,7 +5735,8 @@ module BlueCollarSystems
           glyph_code_text_parser = nil
           if prefer_internal_text
             font_maps = parser.page_font_maps(page_num)
-            parser_opts = { strict_text_fidelity: strict_text_processing }
+            # Raster binds the original show operation to its source glyphs.
+            parser_opts = { strict_text_fidelity: strict_text_processing || requested_text_mode == :raster }
             # For 3D text, preserving native spans avoids accidental
             # concatenation/offset caused by run-merge heuristics.
             parser_opts[:merge_text_runs] = false if requested_text_mode == :text3d
@@ -5762,7 +5778,7 @@ module BlueCollarSystems
             text_source = :external
             if text_items.nil? || text_items.empty?
               font_maps = parser.page_font_maps(page_num)
-              parser_opts = { strict_text_fidelity: strict_text_processing }
+              parser_opts = { strict_text_fidelity: strict_text_processing || requested_text_mode == :raster }
               parser_opts[:merge_text_runs] = false if requested_text_mode == :text3d
               parser_opts[:unmapped_font_resources] =
                 unmapped_font_resources(glyph_code_font_rows)
@@ -6455,6 +6471,11 @@ module BlueCollarSystems
         # spans exist. It is requested delivery, not a fallback, and therefore
         # begins at the terminal Raster rung with no transition ledger.
         if use_item_raster && !Array(text_items).empty?
+          raster_opts = opts
+          if text_source == :internal
+            raster_opts = opts.merge(:internal_raster_fonts =>
+              ItemRasterSourceBounds.page_font_metrics(parser, page_num))
+          end
           raster_parent = builder.page_group ?
             builder.page_group.entities : model.active_entities
           raster_delivery_started = Time.now
@@ -6492,7 +6513,7 @@ module BlueCollarSystems
             complete_item_representation_ladder!(
               stats, model, raster_parent, path, page_num, source_item,
               :raster, controller, [], media_box, svg_page_box,
-              page_rotation, opts, import_start, page_y_offset,
+              page_rotation, raster_opts, import_start, page_y_offset,
               source_svg_document || {},
               layer_mgr.text_fallback_layer, text_items
             )
@@ -8595,7 +8616,11 @@ module BlueCollarSystems
           )
         end
         verify_source_pdf_render_binding!(source_binding)
-        ItemRasterPageRenderer.validate_result!(run, plan)
+        substitutions = []
+        ItemRasterPageRenderer.validate_result!(run, plan) do |requested, rendered|
+          substitutions << { :page => page_num.to_i, :requested_font => requested,
+                             :rendered_font => rendered }
+        end
         actual_png = candidates.find { |candidate| File.file?(candidate) }
         raise RepresentationFidelity::ContractError,
               'transparent item Raster page PNG is missing' unless actual_png
@@ -8606,6 +8631,14 @@ module BlueCollarSystems
                (prepared[:pixel_height].to_f - expected_height).abs <= 2.0
           raise RepresentationFidelity::ContractError,
                 'transparent item Raster page dimensions are misbound'
+        end
+        unless substitutions.empty?
+          opts[:raster_font_substitutions] ||= []
+          opts[:raster_font_substitutions].concat(substitutions)
+          substitutions.each do |row|
+            Logger.warn('Raster.item_page.ghostscript',
+              "Page #{page_num}: rendered #{row[:requested_font]} with #{row[:rendered_font]}; letter shapes may differ.")
+          end
         end
         prepared.merge(
           :page_number => page_num.to_i,

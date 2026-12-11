@@ -8,7 +8,7 @@ module BlueCollarSystems
     module ItemRasterPageRenderer
       RENDERER = 'ghostscript_transparent_page_crop'.freeze
       # PDF's standard 14 fonts need not be embedded. Only these exact built-in
-      # Ghostscript font programs are accepted; a missing arbitrary font is not.
+      # Ghostscript font programs are expected without a fidelity warning.
       STANDARD_FONT_PROGRAMS = {
         'Courier' => 'NimbusMonoPS-Regular', 'Courier-Bold' => 'NimbusMonoPS-Bold',
         'Courier-Oblique' => 'NimbusMonoPS-Italic', 'Courier-BoldOblique' => 'NimbusMonoPS-BoldItalic',
@@ -18,6 +18,26 @@ module BlueCollarSystems
         'Times-Italic' => 'NimbusRoman-Italic', 'Times-BoldItalic' => 'NimbusRoman-BoldItalic',
         'Symbol' => 'StandardSymbolsPS', 'ZapfDingbats' => 'D050000L'
       }.freeze
+
+      # A successful ROM load can also be a replacement for a named face.
+      # These pairs produce usable Raster ink with a page-level fidelity warning.
+      # Keep unknown faces, mismatched styles and external font files out.
+      REPLACEMENT_FONT_PROGRAMS = begin
+        # The bundled renderer uses plain NimbusSans even for styled Calibri.
+        # Only its regular face has a verified style-preserving replacement.
+        pairs = { 'Calibri' => 'NimbusSans-Regular' }
+        [['Arial', 'Arial', 'NimbusSans'],
+         ['CourierNew', 'CourierNewPS', 'NimbusMonoPS'],
+         ['TimesNewRoman', 'TimesNewRomanPS', 'NimbusRoman']].each do |family, ps_name, program|
+          pairs[family] = pairs[ps_name + 'MT'] = program + '-Regular'
+          %w[Bold Italic BoldItalic].each do |style|
+            target = "#{program}-#{style}"
+            pairs["#{family},#{style}"] = pairs["#{family}-#{style}"] = target
+            pairs["#{ps_name}-#{style}MT"] = target
+          end
+        end
+        pairs.freeze
+      end
 
       def self.arguments(executable, source, page, dpi, output)
         unless page.is_a?(Integer) && page > 0 && dpi.is_a?(Integer) && dpi > 0
@@ -97,20 +117,28 @@ module BlueCollarSystems
           message += ": #{detail}" unless detail.empty?
           fail_contract(message)
         end
-        # Do not certify a repaired, font-substituted, or otherwise warned render
-        # as complete merely because the process wrote a PNG and exited zero.
-        diagnostics = [run[:stdout], run[:stderr]].map(&:to_s).join("\n")
-        diagnostics = diagnostics.lines.reject do |line|
-          match = /\ALoading font ([^\r\n]+) \(or substitute\) from %rom%Resource\/Font\/([^\s]+)\s*\z/.match(line)
-          match && STANDARD_FONT_PROGRAMS[match[1]] == match[2]
-        end.join
-        if diagnostics =~ /\b(?:error|warning|unrecoverable|substitut\w*|repair\w*)\b/i
-          fail_contract('transparent item Raster renderer reported unverified PDF interpretation')
+        substitutions = []
+        [run[:stdout], run[:stderr]].each do |stream|
+          stream.to_s.each_line do |line|
+            match = /\ALoading font ([^\r\n]+) \(or substitute\) from %rom%Resource\/Font\/(\S+)\z/.match(line.chomp)
+            if match
+              requested, rendered = match.captures
+              next if STANDARD_FONT_PROGRAMS[requested] == rendered
+              if REPLACEMENT_FONT_PROGRAMS[requested] == rendered
+                substitutions << [requested, rendered]
+                next
+              end
+            end
+            if line =~ /\b(?:error|warning|unrecoverable|substitut\w*|repair\w*)\b/i
+              fail_contract("transparent item Raster renderer reported unverified PDF interpretation: #{line.strip[0, 300]}")
+            end
+          end
         end
         output = plan[:output_path].to_s
         unless File.file?(output) && File.size(output) > 0
           fail_contract('transparent item Raster page PNG is missing or empty')
         end
+        substitutions.uniq.each { |requested, rendered| yield(requested, rendered) } if block_given?
         true
       end
 

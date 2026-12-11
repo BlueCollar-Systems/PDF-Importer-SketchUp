@@ -90,6 +90,36 @@ class ItemRasterBackgroundRenderTest < Minitest::Test
     opts
   end
 
+  def test_replacement_font_page_is_reused_and_reported_once
+    message = 'Loading font CourierNewPS-BoldMT (or substitute) from %rom%Resource/Font/NimbusMonoPS-Bold'
+    with_fake_renderer(COPY + "; puts #{message.inspect}") do |pdf, plans|
+      rows = []
+      opts = import_opts.merge(:raster_font_substitutions => rows)
+      begin
+        refute_nil IMP.start_item_raster_page_prefetch!(pdf, 2, MEDIA_BOX, 0, opts)
+        page = IMP.prepare_item_raster_page!(pdf, 2, MEDIA_BOX, 0, opts)
+        assert page[:render_started_in_background]
+        assert_same page, IMP.prepare_item_raster_page!(pdf, 2, MEDIA_BOX, 0, opts)
+        assert_equal 1, plans.length
+        assert_equal [{ :page => 2, :requested_font => 'CourierNewPS-BoldMT',
+                        :rendered_font => 'NimbusMonoPS-Bold' }], rows
+        stats = { :pages => 1, :text_mode => :raster, :peak_mb => 1,
+                  :primitives => 100, :raster_font_substitutions => rows }
+        report = IMP::QAReport.build_from_stats(pdf, {}, stats)
+        assert_equal 1, report[:result][:warnings]
+        refute report[:fallback][:used]
+        assert_equal 'review', report[:extra][:diagnostics][:quality_level]
+        assert_equal JSON.parse(JSON.generate(rows)), JSON.parse(JSON.generate(report[:extra][:raster_font_substitutions]))
+        summary = report[:extra][:human_summary]
+        assert_includes summary, 'page 2 (CourierNewPS-BoldMT as NimbusMonoPS-Bold)'
+        assert_includes summary, 'Letter shapes and spacing may differ'
+        assert_includes IMP::ReportDialog.completion_status(stats), 'Raster text used replacement fonts'
+      ensure
+        IMP.cleanup_item_raster_page_cache!(opts)
+      end
+    end
+  end
+
   def test_the_background_render_is_collected_instead_of_started_again
     with_fake_renderer(COPY) do |pdf, plans|
       opts = import_opts

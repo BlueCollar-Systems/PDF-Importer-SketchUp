@@ -417,6 +417,7 @@ module BlueCollarSystems
         # Raw step-down rows remain untouched in the detailed report.
         warnings += Array(telemetry_value(stats, :page_step_downs)).uniq.length
         warnings += embedded_image_display_warnings(stats).length
+        warnings += Array(telemetry_value(stats, :raster_font_substitutions)).uniq.length
         # A damaged PDF Poppler had to rebuild: one warning for the whole PDF.
         repair_note = pdf_repair_note(stats)
         warnings += 1 if repair_note
@@ -817,7 +818,8 @@ module BlueCollarSystems
           # Audit import (slow self-checks): true only when the heavy per-page
           # proofs ran (BC_PDF_AUDIT=1, --audit, or the saved setting).
           audit_mode: (stats[:audit_mode] || stats['audit_mode']) == true,
-          font_substitution_note: stats[:font_substitution_note],
+          font_substitution_note: raster_font_substitution_note(stats),
+          raster_font_substitutions: normalize_json(Array(telemetry_value(stats, :raster_font_substitutions)).uniq),
           resolved_scale: stats[:resolved_scale] ? normalize_json(stats[:resolved_scale]) : nil,
           recognition_skipped_pages: Array(stats[:recognition_skipped_pages]).map { |entry| normalize_json(entry) },
           embedded_images: stats[:embedded_images].to_i,
@@ -2777,6 +2779,21 @@ module BlueCollarSystems
         nil
       end
 
+      def raster_font_substitution_note(stats)
+        existing = telemetry_value(stats, :font_substitution_note)
+        rows = Array(telemetry_value(stats, :raster_font_substitutions))
+        return existing if rows.empty?
+        pairs = rows.map do |row|
+          "#{telemetry_value(row, :requested_font)} as #{telemetry_value(row, :rendered_font)}"
+        end.uniq
+        pages = rows.map { |row| telemetry_value(row, :page).to_i }.uniq.sort
+        detail = pairs.first(3).join(', ')
+        detail += " and #{pairs.length - 3} more" if pairs.length > 3
+        note = "Raster text used replacement fonts on page#{'s' if pages.length != 1} #{pages.join(', ')} " \
+               "(#{detail}). Letter shapes and spacing may differ from the original."
+        [existing, note].compact.join(' ')
+      end
+
       def diagnostics_block(stats, warning_count = 0, degraded_renderers = [])
         primitives = stats[:primitives].to_i
         text_entities = stats[:text].to_i
@@ -2816,6 +2833,11 @@ module BlueCollarSystems
             'empty'
           end
         signals << 'embedded_images_extracted' if embedded_images > 0
+        unless Array(telemetry_value(stats, :raster_font_substitutions)).empty?
+          quality_level = 'review' if %w[high moderate].include?(quality_level)
+          signals << 'raster_font_substitution'
+          actions << 'Compare Raster text on the listed pages with the original drawing.'
+        end
         page_step_downs = Array(telemetry_value(stats, :page_step_downs))
         unless page_step_downs.empty?
           # Vector abundance is not proof that uncertain page paint is right.
@@ -3183,6 +3205,8 @@ module BlueCollarSystems
 
         repair_note = extra['pdf_repair_note'].to_s.strip
         parts << repair_note unless repair_note.empty?
+        font_note = extra['font_substitution_note'].to_s.strip
+        parts << font_note unless font_note.empty?
 
         if warnings > 0
           parts << "#{warnings} warning#{'s' if warnings != 1} recorded — review the import log before production use"

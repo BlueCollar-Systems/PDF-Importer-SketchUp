@@ -42,6 +42,9 @@ module BlueCollarSystems
         # A damaged PDF Poppler had to rebuild: said first, because parts of
         # the drawing may be missing.
         line += ' ' + repair_note unless repair_note.empty?
+        unless Array(stat_value(stats, :raster_font_substitutions)).empty?
+          line += ' Raster text used replacement fonts. Check letter shapes and spacing.'
+        end
         raster = raster_fallback_pages(stats)
         unless raster.empty?
           line += " Raster image page#{raster.length == 1 ? '' : 's'}: " +
@@ -70,6 +73,7 @@ module BlueCollarSystems
                   "delivered on page#{pages.length == 1 ? '' : 's'} " \
                   "#{format_page_list(pages)} (#{undelivered[:reasons].join('; ')}); " \
                   'the rest of each page was kept.'
+          line += ' No Raster text items were placed.' if raster_text_lost?(stats)
         end
         unless fill_failures.empty?
           count = fill_failures.length
@@ -110,6 +114,12 @@ module BlueCollarSystems
           :reasons => reasons.uniq.first(3) }
       rescue StandardError
         { :count => 0, :pages => [], :reasons => [] }
+      end
+
+      def self.raster_text_lost?(stats)
+        stat_value(stats, :text_mode).to_s == 'raster' &&
+          stat_value(stats, :text).to_i.zero? &&
+          !Array(stat_value(stats, :text_delivery_failures)).empty?
       end
 
       def self.page_step_down_pages(stats)
@@ -262,7 +272,14 @@ module BlueCollarSystems
       def self.build_summary(stats)
         lines = []
         cancelled = stats[:cancelled] == true
-        lines << (cancelled ? 'Import Cancelled' : 'Import Complete!')
+        failures = Array(stat_value(stats, :text_delivery_failures))
+        lines << if cancelled
+                   'Import Cancelled'
+                 elsif !failures.empty?
+                   'Import finished with text delivery problems'
+                 else
+                   'Import Complete!'
+                 end
         lines << ""
 
         if cancelled
@@ -297,11 +314,12 @@ module BlueCollarSystems
 
         text = stats[:text] || 0
         if text > 0
-          mode_label = case stats[:text_mode]
-                       when :geometry then "as geometry"
-                       when :glyphs then "as glyph geometry"
-                       when :text3d then "as 3D text"
-                       when :labels then "as labels"
+          mode_label = case stat_value(stats, :text_mode).to_s
+                       when 'geometry' then "as geometry"
+                       when 'glyphs' then "as glyph geometry"
+                       when 'text3d' then "as 3D text"
+                       when 'labels' then "as labels"
+                       when 'raster' then "as Raster images"
                        else ""
                        end
           lines << "#{text} text items imported#{mode_label.empty? ? '.' : ' ' + mode_label + '.'}"
@@ -317,22 +335,21 @@ module BlueCollarSystems
           approximations[:reasons].first(5).each { |reason,count| lines << "  #{count}: #{reason}." }
         end
 
-        failures = Array(stats[:text_delivery_failures])
         unless failures.empty?
           lines << ""
-          lines << "#{failures.length} text item(s) could not be delivered; " \
-                   'the rest of each page (lines, fills, pictures and the ' \
-                   'other text) was kept.'
+          lines << "#{failures.length} text item(s) could not be delivered."
+          lines << 'No Raster text items were placed.' if raster_text_lost?(stats)
           if failures.any? { |failure| stat_value(failure, :reason).to_s == 'renderer_missing' }
             lines << '  The free PDF text helper (Poppler or MuPDF) could not ' \
                      'run. Open Extensions > PDF Vector Importer > ' \
                      'Compatibility Report to check it.'
           end
           failures.first(8).each do |failure|
-            source_id = (failure[:source_span_id] ||
-                         failure['source_span_id']).to_s
-            reason = (failure[:reason] || failure['reason']).to_s
-            lines << "  #{source_id}: #{reason}" unless source_id.empty?
+            source = stat_value(failure, :source_span_id).to_s
+            source = "Page #{stat_value(failure, :page)}" if source.empty?
+            reason = stat_value(failure, :reason).to_s
+            detail = stat_value(failure, :detail).to_s.strip
+            lines << "  #{source}: #{[reason, detail].reject(&:empty?).uniq.join(' — ')}"
           end
         end
 
@@ -405,7 +422,9 @@ module BlueCollarSystems
         # Quality confidence
         lines << ""
         total = (edges + faces + arcs)
-        if approximations[:count] > 0
+        if raster_text_lost?(stats)
+          lines << 'Import quality: Review needed — all requested Raster text was left out.'
+        elsif approximations[:count] > 0
           lines << 'Import quality: Review needed — some source line widths remain approximate.'
         elsif total > 50
           lines << "Import quality: High — good vector content."
@@ -528,6 +547,10 @@ module BlueCollarSystems
           'SketchUp label fallback'
         when 'internal_parser'
           'Internal PDF text parser'
+        when 'ghostscript_real_item_raster'
+          'Ghostscript Raster text images'
+        when 'pdftocairo_real_raster'
+          'Poppler Raster page image (pdftocairo)'
         else
           renderer.to_s.empty? ? 'Unknown text renderer' : renderer.to_s
         end

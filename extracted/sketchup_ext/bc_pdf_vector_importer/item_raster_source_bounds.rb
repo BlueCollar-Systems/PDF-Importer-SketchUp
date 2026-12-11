@@ -189,7 +189,155 @@ module BlueCollarSystems
         result
       end
 
-      def self.prepare(document, items, media, render_box, rotation, page, source_sha)
+      # Adobe Helvetica AFM 002.000, StandardEncoding codes 32 through 126.
+      # These are advances in thousandths of an em, never crop dimensions.
+      HELVETICA_ASCII_WIDTHS = [
+        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+        222, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+      ].freeze
+
+      # Only these simple fonts give one original character code per byte.
+      # Use declared advances, never the parser's half-em run-width estimate.
+      def self.page_font_metrics(parser, page)
+        objects = PdfColorSpace::Objects.new(parser)
+        metrics = {}
+        (parser.page_font_resource_dict(page) || {}).each do |name, ref|
+          font = objects.dict(ref)
+          next unless font && %w[/Type1 /TrueType /Type3].include?(font['/Subtype'])
+          if font['/Subtype'] == '/Type3'
+            matrix = Array(objects.array(font['/FontMatrix'])).map { |n| objects.number(n) }
+            next unless matrix == [0.001, 0, 0, 0.001, 0, 0]
+          end
+          first = objects.number(font['/FirstChar'])
+          widths = Array(objects.array(font['/Widths'])).map { |n| objects.number(n) }
+          standard = font['/Subtype'] == '/Type1' && font['/BaseFont'] == '/Helvetica' &&
+            !font.key?('/Widths') && !font.key?('/FontDescriptor') &&
+            [nil, '/StandardEncoding', '/WinAnsiEncoding'].include?(font['/Encoding'])
+          if standard
+            first, widths = 32, HELVETICA_ASCII_WIDTHS
+            if font['/Encoding'] == '/WinAnsiEncoding'
+              widths = widths.dup
+              widths[39 - first], widths[96 - first] = 191, 333 # quotesingle, grave
+            end
+          end
+          metrics[name.to_s.sub(%r{^/}, '')] = [first, widths]
+        end
+        metrics
+      end
+
+      def self.show_origins(item, fonts)
+        metrics = fonts[item.font_name.to_s.sub(%r{^/}, '')]
+        matrix, state = item.source_text_matrix, item.source_text_state
+        return [] unless metrics && matrix && state && state[:render_mode] == 0
+        first, widths = metrics
+        em = state[:font_size] * state[:horizontal_scale] / 1000.0
+        cursor, origins = 0.0, []
+        Array(item.source_code_tokens).each do |token|
+          if token.key?(:adjustment)
+            return origins << nil unless cursor
+            cursor -= token[:adjustment] * em
+          else
+            [token.fetch(:raw_hex)].pack('H*').each_byte do |code|
+              return origins << nil unless cursor
+              origins << [matrix[4] + cursor * matrix[0] + state[:rise] * matrix[2],
+                          matrix[5] + cursor * matrix[1] + state[:rise] * matrix[3],
+                          code]
+              width = first && code >= first ? widths[(code - first).to_i] : nil
+              space = code == 32 ? state[:word_spacing] : 0.0
+              cursor = width && cursor + width*em +
+                (state[:char_spacing] + space)*state[:horizontal_scale]
+            end
+          end
+        end
+        origins
+      end
+
+      # Cairo emits an explicit use of an empty definition for some spaces.
+      # Keep those pen observations for mixed spans only. They supply no ink
+      # bounds and cannot certify a whitespace-only item.
+      def self.empty_glyph_pens(svg, media, render_box, rotation)
+        empty = {}
+        svg.scan(/<g id="(glyph-\d+-\d+)">\s*<\/g>/) { |id| empty[id.first] = true }
+        return [] if empty.empty?
+        view = SvgTextRenderer.parse_viewbox(svg)
+        display = PageTransform.transform_bbox(*render_box, media, rotation)
+        pens = []
+        SvgTextRenderer.parse_use_placements(svg).each_with_index do |use, i|
+          next unless empty[use[:glyph_id]]
+          matrix = use[:matrix]
+          x = use[:x] + (matrix ? matrix[4] : 0) - view[0]
+          y = view[1] + view[3] - use[:y] - (matrix ? matrix[5] : 0)
+          px, py = raw_source_point(x, y, display, media, rotation)
+          pens << { :x => px, :y => py, :placement_index => i, :empty_outline => true }
+        end
+        pens
+      end
+
+      # Bind the source show to observed outlines at every original pen
+      # position, in PDF space. A nearby outline cannot replace a missing one.
+      def self.internal_glyph_runs(items, pens, boxes, media, fonts, result)
+        return {} if pens.empty?
+        rows = pens.each_with_index.map do |pen, i|
+          ink = pen[:ink_bbox_pdf]
+          x, y = pen[:x] + media[0], pen[:y] + media[1]
+          box = boxes[pen[:placement_index]] ||
+            (ink ? [ink[0]+media[0], ink[1]+media[1], ink[2]+media[0], ink[3]+media[1]] : [x, y, x, y])
+          { :index => i, :x => x, :y => y, :ink => box,
+            :x0 => [x, box[0]].min, :y0 => [y, box[1]].min,
+            :x1 => [x, box[2]].max, :y1 => [y, box[3]].max }
+        end
+        index = CairoGlyphSource.build_span_spatial_index(rows)
+        # Cairo serializes use coordinates to fractional PDF points.
+        tol = 0.02
+        runs, claims = {}, Hash.new(0)
+        items.each do |item|
+          sid = item.source_span_id
+          next if result[sid][:canonical_source_box]
+          result[sid][:reason] = 'internal_glyph_run_unverified'
+          run = show_origins(item, fonts).map do |x, y, code|
+            next unless x && y
+            near = CairoGlyphSource.span_spatial_candidate_rows(index, x, y,
+              [x-tol, y-tol, x+tol, y+tol]).select do |r|
+              (r[:x]-x).abs <= tol && (r[:y]-y).abs <= tol
+            end
+            near.each { |r| claims[r[:index]] += 1 }
+            next unless near.length == 1
+            candidate = near.first
+            if pens[candidate[:index]][:empty_outline]
+              :blank if code == 32
+            else
+              candidate
+            end
+          end
+          run.delete(:blank)
+          next if run.empty? || run.include?(nil)
+          box = union(run.map { |r| r[:ink] })
+          # The item crop pads by 1.5 pt, then rounds outward by less than
+          # one device pixel (at most 0.48 pt at the minimum 150 DPI).
+          crop = [box[0]-2, box[1]-2, box[2]+2, box[3]+2]
+          neighbors = CairoGlyphSource.span_spatial_candidate_rows(index, item.x, item.y, crop)
+          owned = {}
+          run.each { |r| owned[r[:index]] = true }
+          if neighbors.any? { |r|
+               ink = r[:ink]
+               !pens[r[:index]][:empty_outline] && !owned[r[:index]] && ink[2] > crop[0] &&
+                 ink[3] > crop[1] && ink[0] < crop[2] && ink[1] < crop[3] }
+            result[sid][:reason] = 'internal_glyph_crop_overlaps_peer'
+            next
+          end
+          runs[sid] = owned.keys
+        end
+        runs.delete_if { |_sid, indices| indices.any? { |i| claims[i] != 1 } }
+        runs.each { |sid, indices| runs[sid] = indices.map { |i| pens[i][:placement_index] } }
+        runs
+      end
+
+      def self.prepare(document, items, media, render_box, rotation, page, source_sha,
+                       internal_fonts = nil)
         result = {}
         Array(items).each do |item|
           result[RepresentationFidelity.source_span_id(item)] = base(
@@ -244,6 +392,11 @@ module BlueCollarSystems
         pens = source_pens(svg, media, render_box, rotation)
         match = CairoGlyphSource.match_spans(pens, items, media)
         boxes = placement_ink_boxes(svg, media, render_box, rotation)
+        internal = {}
+        if internal_fonts
+          observed = pens + empty_glyph_pens(svg, media, render_box, rotation)
+          internal = internal_glyph_runs(items, observed, boxes, media, internal_fonts, result)
+        end
         owners = {}
         assignments = {}
         Array(match[:placement_matches]).each do |record|
@@ -253,13 +406,20 @@ module BlueCollarSystems
           assignments[record[:source_span_id].to_s] ||= []
           assignments[record[:source_span_id].to_s] << record
         end
+        internal.each do |sid, indices|
+          assignments[sid] = indices.map do |index|
+            (owners[index] ||= []) << sid
+            { :placement_index => index }
+          end
+        end
         svg_sha = Digest::SHA256.hexdigest(svg)
         result.each do |sid, row|
           ImportRunControl.heartbeat_tick!(:text_match) if defined?(ImportRunControl)
           assigned = Array(assignments[sid])
           indices = assigned.map { |r| r[:placement_index] }
           row[:source_svg_sha256] = svg_sha
-          row[:reason] = 'source_ink_ownership_unqualified'
+          row[:reason] = 'source_ink_ownership_unqualified' unless
+            internal_fonts && !row[:canonical_source_box]
           next if indices.empty? || indices.uniq.length != indices.length ||
             indices.any? { |index| owners[index] != [sid] || !boxes.key?(index) }
           records = indices.sort.map { |index|
@@ -268,6 +428,10 @@ module BlueCollarSystems
           row[:reason] = 'unique_page_source_match'
           row[:source_placements] = records
           row[:source_ink_box] = union(records.map { |record| record[:ink_box] })
+          if internal.key?(sid)
+            row[:canonical_source_box] = row[:source_ink_box].dup
+            row[:canonical_box_basis] = 'internal_show_source_glyphs'
+          end
         end
         result
       rescue StandardError => error
@@ -300,6 +464,10 @@ module BlueCollarSystems
           actual = value(evidence, key)
           equal = [:canonical_source_box, :media_box].include?(key) ? same_box?(actual, expected) : actual == expected
           fail_contract("source bounds #{key} differs from its source") unless equal
+        end
+        if value(evidence, :canonical_box_basis) == 'internal_show_source_glyphs' &&
+            (status != QUALIFIED || !same_box?(canonical, value(evidence, :source_ink_box)))
+          fail_contract('internal source box differs from the observed glyph ink')
         end
         return canonical if status == UNQUALIFIED
         placements = value(evidence, :source_placements)
