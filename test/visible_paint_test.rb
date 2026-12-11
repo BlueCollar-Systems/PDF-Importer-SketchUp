@@ -41,4 +41,34 @@ class VisiblePaintTest < Minitest::Test
     assert paths.first.source_stroke_style_proven
     refute Parser.fill_opacity_effect({'/D'=>[[-1],2]}, objects)[:stroke_style_proven]
   end
+
+  def test_clipped_opaque_inset_cuts_only_earlier_polygon_fill
+    polygon = '0 0 m 12 0 l 12 4 l 4 4 l 4 12 l 0 12 l h B '
+    inset = 'q 0 0 6 12 re W n 1 g 2 1 8 2 re f Q '
+    earlier, cover, later = paths = Parser.new([polygon + inset + polygon],nil).parse
+    cells = Paint.inset_cells(paths,Page)
+    assert_equal [earlier.object_id], cells.keys
+    area = cells.fetch(earlier.object_id).inject(0) do |sum,loop|
+      sum + Importer::VectorStrokeFootprint.area2(loop).abs / 2
+    end
+    assert_equal 72, area
+    assert earlier.stroke
+    refute cells.key?(later.object_id)
+    cover.source_fill_opacity = 0.5
+    assert_empty Paint.inset_cells(paths,Page)
+  end
+
+  def test_spanning_stroke_partitions_inset_at_source_width
+    raw = '0 0 15 15 re B 1 g 2 4 10 5 re f 2 w 0 G 12 6 m 2 6 l S'
+    paths = Parser.new([raw],nil).parse
+    ink = {}
+    fills = Paint.inset_cells(paths, Page, ink)
+    white = fills.fetch(paths[1].object_id).map { |cell| Paint.bounds(cell) }
+    assert_equal [[2,4,12,5],[2,7,12,9]], white.sort
+    assert_equal [[2,5,12,7]], ink.fetch(paths[2].object_id).map { |cell| Paint.bounds(cell) }
+    covered = Parser.new([raw + ' 5 5 2 2 re f'],nil).parse
+    ink = {}
+    Paint.inset_cells(covered, Page, ink)
+    assert_empty ink
+  end
 end

@@ -160,6 +160,8 @@ jobs:
           ruby test/original_annotation_pipeline_test.rb
           ruby test/page_paint_bounds_test.rb
           ruby test/separation_fill_fidelity_test.rb
+          ruby test/tiling_pattern_test.rb
+          ruby test/visible_paint_test.rb
           ruby test/stroke_clipping_test.rb
           ruby test/stroke_color_preservation_test.rb
           ruby test/stroke_batch_certainty_test.rb
@@ -312,6 +314,10 @@ jobs:
           ruby test/annotation_microstroke_geometry_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/original_annotation_pipeline_test.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ruby test/tiling_pattern_test.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ruby test/visible_paint_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ruby test/stroke_clipping_test.rb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
