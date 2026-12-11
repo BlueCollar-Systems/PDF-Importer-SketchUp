@@ -8637,7 +8637,7 @@ module BlueCollarSystems
           opts[:raster_font_substitutions].concat(substitutions)
           substitutions.each do |row|
             Logger.warn('Raster.item_page.ghostscript',
-              "Page #{page_num}: rendered #{row[:requested_font]} with #{row[:rendered_font]}; letter shapes may differ.")
+              "Page #{page_num}: rendered #{row[:requested_font]} with #{row[:rendered_font]}; letter shapes, bold and italic may differ.")
           end
         end
         prepared.merge(

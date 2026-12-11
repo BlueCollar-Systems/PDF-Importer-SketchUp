@@ -112,7 +112,7 @@ class ItemRasterBackgroundRenderTest < Minitest::Test
         assert_equal JSON.parse(JSON.generate(rows)), JSON.parse(JSON.generate(report[:extra][:raster_font_substitutions]))
         summary = report[:extra][:human_summary]
         assert_includes summary, 'page 2 (CourierNewPS-BoldMT as NimbusMonoPS-Bold)'
-        assert_includes summary, 'Letter shapes and spacing may differ'
+        assert_includes summary, 'Letter shapes, bold, italic and spacing may differ'
         assert_includes IMP::ReportDialog.completion_status(stats), 'Raster text used replacement fonts'
       ensure
         IMP.cleanup_item_raster_page_cache!(opts)

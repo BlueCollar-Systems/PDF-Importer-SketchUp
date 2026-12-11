@@ -2790,7 +2790,7 @@ module BlueCollarSystems
         detail = pairs.first(3).join(', ')
         detail += " and #{pairs.length - 3} more" if pairs.length > 3
         note = "Raster text used replacement fonts on page#{'s' if pages.length != 1} #{pages.join(', ')} " \
-               "(#{detail}). Letter shapes and spacing may differ from the original."
+               "(#{detail}). Letter shapes, bold, italic and spacing may differ from the original."
         [existing, note].compact.join(' ')
       end
 

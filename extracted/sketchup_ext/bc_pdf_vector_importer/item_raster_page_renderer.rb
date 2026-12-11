@@ -19,24 +19,20 @@ module BlueCollarSystems
         'Symbol' => 'StandardSymbolsPS', 'ZapfDingbats' => 'D050000L'
       }.freeze
 
-      # A successful ROM load can also be a replacement for a named face.
-      # These pairs produce usable Raster ink with a page-level fidelity warning.
-      # Keep unknown faces, mismatched styles and external font files out.
-      REPLACEMENT_FONT_PROGRAMS = begin
-        # The bundled renderer uses plain NimbusSans even for styled Calibri.
-        # Only its regular face has a verified style-preserving replacement.
-        pairs = { 'Calibri' => 'NimbusSans-Regular' }
-        [['Arial', 'Arial', 'NimbusSans'],
-         ['CourierNew', 'CourierNewPS', 'NimbusMonoPS'],
-         ['TimesNewRoman', 'TimesNewRomanPS', 'NimbusRoman']].each do |family, ps_name, program|
-          pairs[family] = pairs[ps_name + 'MT'] = program + '-Regular'
-          %w[Bold Italic BoldItalic].each do |style|
-            target = "#{program}-#{style}"
-            pairs["#{family},#{style}"] = pairs["#{family}-#{style}"] = target
-            pairs["#{ps_name}-#{style}MT"] = target
-          end
-        end
-        pairs.freeze
+      # A font the PDF names but does not carry is drawn with a built-in face.
+      # Letter fonts keep the right characters in the right places; only the
+      # letter shapes, weight or slant change, so the page is delivered with a
+      # warning. Symbol, check-mark and barcode fonts do not: their codes would
+      # come out as ordinary letters.
+      SYMBOL_FONT_NAME = /symbol|ding|sorts|marlett|gdt|mt-?extra|barcode|code-?(?:39|93|128)|3of9|idautomation/i
+      SYMBOL_FAMILY_NAME = /\ASymbol(?:MT)?(?:[,-].*)?\z/
+      SYMBOL_PROGRAM = 'StandardSymbolsPS'.freeze
+      PICTURE_PROGRAM = 'D050000L'.freeze
+
+      def self.readable_replacement?(requested, rendered)
+        return false if STANDARD_FONT_PROGRAMS.key?(requested) || rendered == PICTURE_PROGRAM
+        return SYMBOL_FAMILY_NAME === requested if rendered == SYMBOL_PROGRAM
+        (SYMBOL_FONT_NAME =~ requested).nil?
       end
 
       def self.arguments(executable, source, page, dpi, output)
@@ -124,9 +120,13 @@ module BlueCollarSystems
             if match
               requested, rendered = match.captures
               next if STANDARD_FONT_PROGRAMS[requested] == rendered
-              if REPLACEMENT_FONT_PROGRAMS[requested] == rendered
+              if readable_replacement?(requested, rendered)
                 substitutions << [requested, rendered]
                 next
+              end
+              if SYMBOL_FONT_NAME =~ requested && !STANDARD_FONT_PROGRAMS.key?(requested)
+                fail_contract("this page uses the symbol font #{requested[0, 100]}, which is not in the PDF; " \
+                              "a replacement would show wrong symbols (#{line.strip[0, 300]})")
               end
             end
             if line =~ /\b(?:error|warning|unrecoverable|substitut\w*|repair\w*)\b/i

@@ -43,7 +43,7 @@ module BlueCollarSystems
         # the drawing may be missing.
         line += ' ' + repair_note unless repair_note.empty?
         unless Array(stat_value(stats, :raster_font_substitutions)).empty?
-          line += ' Raster text used replacement fonts. Check letter shapes and spacing.'
+          line += ' Raster text used replacement fonts. Check letter shapes, bold, italic and spacing.'
         end
         raster = raster_fallback_pages(stats)
         unless raster.empty?
