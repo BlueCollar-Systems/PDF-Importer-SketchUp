@@ -49,7 +49,7 @@ module BlueCollarSystems
                       :source_stroke_opacity, :source_clip_clear, :source_fill_clip, :source_visibility_covers,
                       :source_miter_limit, :source_stroke_style_proven, :source_stroke_clip,
                       :source_stroke_ctm_proven, :source_stroke_solid_color_proven,
-                      :fill_rule
+                      :fill_rule, :source_fill_pattern, :source_device_fill
       end
 
       # Fill-only operators retain the established closed-contour convention.
@@ -594,6 +594,7 @@ module BlueCollarSystems
         @stroke_color = [0.0, 0.0, 0.0]
         @stroke_solid_color_proven = true
         @fill_color = [0.0, 0.0, 0.0]
+        @fill_pattern = nil
         # Evidence for planar white-mask composition only. The renderer's
         # existing material behavior is unchanged. PDF's initial nonstroking
         # alpha is 1; an unresolved ExtGState makes that evidence unknown.
@@ -630,6 +631,7 @@ module BlueCollarSystems
           stroke_color: @stroke_color.dup,
           stroke_solid_color_proven: @stroke_solid_color_proven,
           fill_color: @fill_color.dup,
+          fill_pattern: @fill_pattern,
           fill_opacity: @fill_opacity,
           stroke_opacity: @stroke_opacity,
           stroke_style_proven: @stroke_style_proven,
@@ -661,6 +663,7 @@ module BlueCollarSystems
         @stroke_color = gs[:stroke_color]
         @stroke_solid_color_proven = gs[:stroke_solid_color_proven]
         @fill_color = gs[:fill_color]
+        @fill_pattern = gs[:fill_pattern]
         @fill_opacity = gs[:fill_opacity]
         @stroke_opacity = gs[:stroke_opacity]
         @stroke_style_proven = gs[:stroke_style_proven]
@@ -1142,6 +1145,7 @@ module BlueCollarSystems
           @stroke_solid_color_proven = false
 
         when 'cs' # Fill color space
+          @fill_pattern = nil
           name_token = operands.find { |t| t[:type] == :name }
           if name_token
             @color_space_fill = name_token[:value]
@@ -1162,6 +1166,7 @@ module BlueCollarSystems
           @stroke_solid_color_proven = operands.all? { |t| t[:type] == :number } && known_solid_stroke_components?(nums, @color_space_stroke)
 
         when 'sc', 'scn' # Fill color (general)
+          @fill_pattern = pattern_binding(operands.last) if @color_space_fill == '/Pattern'
           # Pattern-only scn may provide no numeric components.
           unless nums.empty?
             unless @fill_space && apply_space_color(false, nums)
@@ -1472,6 +1477,8 @@ module BlueCollarSystems
         )
 
         @paths << path
+        path.source_device_fill = %w[/DeviceGray /DeviceRGB /DeviceCMYK].include?(@color_space_fill) if fill
+        path.source_fill_pattern = @fill_pattern || :unresolved if fill && @color_space_fill == '/Pattern'
         path.source_paint_order = @source_paint_order.dup
         path.source_fill_opacity =
           (@fill_mask_clear == true && @fill_blend_normal == true) ? @fill_opacity : nil
@@ -1678,7 +1685,7 @@ module BlueCollarSystems
         if given.is_a?(Hash)
           # Preserve the fifth-argument page colour-map API while preferring
           # the actual resource scopes attached to inlined Form byte ranges.
-          return PdfColorSpace::ResourceScope.new(given) if given.key?('/ColorSpace')
+          return PdfColorSpace::ResourceScope.new(given) if given.key?('/ColorSpace') || given.key?('/Pattern')
           attached = PdfColorSpace::ResourceScope.of(stream)
           return attached if attached
           return PdfColorSpace::ResourceScope.new('/ColorSpace' => given)
@@ -1694,6 +1701,16 @@ module BlueCollarSystems
         offset = @source_paint_order ? @source_paint_order[1] : nil
         @color_space_resolver.space(name, @resource_scope.chain_at(offset))
       rescue StandardError
+        nil
+      end
+
+      def pattern_binding(name)
+        return unless name && name[:type] == :name && @resource_scope
+        objects = PdfColorSpace::Objects.new(@pdf_parser)
+        @resource_scope.chain_at(@source_paint_order[1]).each do |resources|
+          patterns = objects.dict(resources['/Pattern'])
+          return [objects, patterns[name[:value]]] if patterns && patterns.key?(name[:value])
+        end
         nil
       end
 
