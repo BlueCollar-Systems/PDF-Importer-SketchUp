@@ -6,6 +6,7 @@
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
 require File.join(File.dirname(__FILE__), 'visible_paint')
+require_relative 'tiling_pattern'
 require File.join(File.dirname(__FILE__), 'page_transform')
 require File.join(File.dirname(__FILE__), 'representation_fidelity')
 require File.join(File.dirname(__FILE__), 'import_run_control')
@@ -178,10 +179,17 @@ module BlueCollarSystems
         @color_group_parents = {}
         fill_targets = {}
         @fill_only_groups = []
-
+        @pattern_cells = {}
+        inset_ink = {}
         page_width  = PageTransform.effective_width(@media_box, @page_rotation)
         page_height_pts = PageTransform.effective_height(@media_box, @page_rotation)
         page_area_pts = page_width * page_height_pts
+        inset_cells = {}
+        if @import_fills
+          inset_cells = VisiblePaint.inset_cells(@paths, @page_clip_box, inset_ink) do |cover, box|
+            !discardable_page_artifact?(cover, box, page_area_pts)
+          end
+        end
         clipped_fill_boxes = @paths.select do |path|
           path.respond_to?(:clip_fill_rule) && path.clip_fill_rule
         end.map { |path| compute_path_bbox(path) }.compact
@@ -230,7 +238,8 @@ module BlueCollarSystems
           # be preserved for drawing accuracy.
           path_bbox = compute_path_bbox(path)
           next if path_bbox && paint_entirely_outside_page?(path, path_bbox)
-          if path_bbox && discardable_page_artifact?(path, path_bbox, page_area_pts)
+          pattern = path.respond_to?(:source_fill_pattern) && path.source_fill_pattern
+          if path_bbox && !pattern && discardable_page_artifact?(path, path_bbox, page_area_pts)
             next
           end
 
@@ -246,6 +255,15 @@ module BlueCollarSystems
           path_layer = resolve_layer(path.layer_name)
           if should_stroke
             dest,path_layer = organize_lineweight!(dest,path,path_layer)
+          end
+          if inset_ink.key?(path.object_id) && @lineweight_mode != 'Preserve visually'
+            band = dest.add_group
+            band.name = 'PDF inset stroke'
+            band.set_attribute('BC_PDF_Importer', 'source_paint_order', path.source_paint_order)
+            inset_ink[path.object_id].each do |cell|
+              points = cell.map { |x,y,_z| pdf_to_su(x, y, page_origin_x, page_origin_y) }
+              draw_face(band.entities, points, path_layer, path.stroke_color, true)
+            end
           end
 
           # Determine dash rendering info
@@ -265,6 +283,11 @@ module BlueCollarSystems
           # Keep the complete editable source fill beneath a separate visible
           # composition; only the latter may be partitioned around later ink.
           fill_dest = nil
+          if should_fill && pattern
+            draw_pattern(dest, path, path_idx, path_layer)
+            should_fill = false
+            next unless should_stroke
+          end
           if should_fill
             order = path.respond_to?(:source_paint_order) ? path.source_paint_order : nil
             fill_key = order ? [dest.object_id, order] : dest.object_id
@@ -286,7 +309,19 @@ module BlueCollarSystems
             fill_dest = fill_targets[fill_key]
           end
 
-          if should_fill && path.respond_to?(:clip_fill_rule) && path.clip_fill_rule
+          if should_fill && inset_cells.key?(path.object_id)
+            complete = fill_dest.add_group
+            complete.name = 'PDF complete source contour'
+            complete.set_attribute('BC_PDF_Importer', 'source_fill_original', true)
+            complete.hidden = true
+            loop = filled_subpath_loops(path, page_origin_x, page_origin_y).first
+            draw_source_fill(complete.entities, loop, path, path_idx, 0, path_layer, path.fill_color, true)
+            inset_cells[path.object_id].each_with_index do |cell, index|
+              points = cell.map { |x,y,_z| pdf_to_su(x, y, page_origin_x, page_origin_y) }
+              draw_source_fill(fill_dest, points, path, path_idx, index, path_layer, path.fill_color, true)
+            end
+            should_fill = false
+          elsif should_fill && path.respond_to?(:clip_fill_rule) && path.clip_fill_rule
             loops = path.subpaths.map do |subpath|
               subpath_to_points(subpath).map do |pt|
                 sx, sy = self.class.sheet_xy(pt)
@@ -1679,6 +1714,47 @@ module BlueCollarSystems
         draw_face(bounded_source_fill_target(entities), points, layer, fill_rgb, hide_edges)
       ensure
         @source_fill_context = prior
+      end
+
+      def draw_pattern(entities, path, path_index, layer)
+        binding = path.source_fill_pattern
+        ref = binding.is_a?(Array) ? binding.last : binding
+        spec = @pattern_cells[ref] ||= TilingPattern.read(binding)
+        group = entities.add_group
+        group.name = 'PDF tiling pattern'
+        set_layer(group, layer)
+        group.set_attribute('BC_PDF_Importer', 'source_pattern_ref', ref.to_s)
+        group.set_attribute('BC_PDF_Importer', 'source_paint_order', path.source_paint_order)
+        face_count = 0
+        TilingPattern.each_tile(spec, path, @page_clip_box) do |marks|
+          run_checkpoint!(:geometry_path, :page=>@page_number, :path_index=>path_index)
+          tile = group.entities.add_group
+          tile.name = 'PDF pattern cell'
+          # Work above SketchUp's small-face tolerance. Cutting the later
+          # marks into the same face collection paints holes in a background
+          # natively and leaves no competing coplanar surface.
+          factor = 1024.0
+          tile.transformation = Geom::Transformation.scaling(1.0 / factor)
+          marks.each do |rgb, loop|
+            points = loop.map do |x,y|
+              p = pdf_to_su(x,y,@media_box[0],@media_box[1])
+              Geom::Point3d.new(p.x.to_f*factor, p.y.to_f*factor, 0)
+            end
+            face = tile.entities.add_face(points)
+            raise TilingPattern::Unsupported, 'host rejected a clipped pattern face' unless face
+            style_face(face, layer, rgb)
+            hide_fill_edges(face)
+            face_count += 1
+          end
+        end
+        @face_count += face_count
+        group.erase! if face_count == 0
+      rescue TilingPattern::Unsupported, VectorStrokeFootprint::Unsupported,
+             StrokeClipping::Unsupported, PlanarRegionPartition::Error, ArgumentError, RangeError => error
+        group.erase! if group && group.valid?
+        failure = record_fill_failure([], 'source_tiling_pattern_undelivered', error.message)
+        failure.merge!(:source_kind=>'pdf_tiling_pattern', :path_index=>path_index,
+          :source_paint_order=>path.source_paint_order, :pattern_reference=>ref.to_s)
       end
 
       def draw_source_compound_fill(entities, loops, path, path_index, rule,

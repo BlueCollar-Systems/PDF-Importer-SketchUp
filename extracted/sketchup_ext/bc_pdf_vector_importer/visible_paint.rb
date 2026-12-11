@@ -79,6 +79,106 @@ module BlueCollarSystems
         copy
       end
 
+      # Later opaque rectangular fills can knock a hole in an earlier outlined
+      # polygon. Build only the visible face cells and keep its stroke intact.
+      # A resource dictionary can be shared by pages with different paint, so
+      # qualify the two paints and their actual clips at the use site.
+      def inset_cells(paths, page, inset_ink = {})
+        return {} unless StrokeClipping.finite_box?(page)
+        grid = Hash.new { |hash, key| hash[key] = [] }
+        paths.each do |path|
+          next unless path.fill && !path.stroke && !path.layer_name &&
+            path.respond_to?(:source_device_fill) && path.source_device_fill &&
+            path.source_fill_opacity == 1 && path.source_paint_order
+          next unless path.source_clip_clear || (path.source_fill_clip && path.source_fill_clip[:rectangles])
+          rect = StrokeClipping.rectangle(path.subpaths)
+          next unless rect
+          next if block_given? && !yield(path, rect)
+          box = StrokeClipping.effective_bounds(path.source_fill_clip, page, rect)
+          next if box == :empty
+          record = [path, box]
+          cells(box, page) { |key| grid[key] << record }
+        end
+        result = {}
+        insets = {}
+        return result if grid.empty?
+        paths.each do |path|
+          next unless path.fill && path.stroke && !path.layer_name &&
+            path.respond_to?(:source_device_fill) && path.source_device_fill && path.fill_rule == :nonzero &&
+            path.source_paint_order && path.subpaths.size == 1 && !path.clip_fill_rule
+          segments = path.subpaths.first.segments
+          next unless segments.size.between?(4, 256) && segments.all? { |s| [:move,:line].include?(s.type) }
+          points = segments.map { |s| s.points.last }
+          box = bounds(points)
+          next unless StrokeClipping.finite_box?(box)
+          clip = path.source_fill_clip
+          next unless path.source_clip_clear || (clip && clip[:rectangles] &&
+            StrokeClipping.effective_bounds(clip, page, box) == box)
+          nearby = []
+          cells(box, page) { |key| nearby.concat(grid.fetch(key, [])) }
+          covers = nearby.uniq { |cover, _| cover.object_id }.select do |cover, rect|
+            (cover.source_paint_order <=> path.source_paint_order) == 1 && overlap?(box, rect)
+          end
+          next if covers.empty? || covers.size > 64
+          masks = covers.map do |_, (l,b,r,t)|
+            { :loops => [[[l,b],[r,b],[r,t],[l,t]]] }
+          end
+          begin
+            partition = PlanarRegionPartition.partition([{ :loops => [points] }], masks)
+            if partition.any? { |part| part[:region] == :ink }
+              result[path.object_id] = partition.select { |part| part[:region] == :white }.map { |part| part[:loop] }
+              covers.each { |cover, rect| insets[cover.object_id] = [cover, rect] }
+            end
+          rescue PlanarRegionPartition::Error
+            # Keep the original editable path if the bounded partition cannot complete.
+          end
+        end
+        split_inset_bands(paths, insets, result, inset_ink)
+        result
+      end
+
+      # A solid stroke spanning an inset divides the visible fill into bands.
+      # Preserve those areas even when ordinary linework uses native editable
+      # centerlines, whose screen width changes with the camera. Only compose
+      # an isolated inset with a single divider and no later intersecting fill.
+      def split_inset_bands(paths, insets, fills, ink)
+        return if insets.empty? || insets.size * paths.size > 500_000
+        later_fills = paths.select { |p| p.fill && p.source_paint_order }.map do |p|
+          points = p.subpaths.flat_map { |sub| sub.segments.flat_map(&:points) }
+          [p.source_paint_order, bounds(points)] unless points.empty?
+        end.compact
+        lines = paths.select do |p|
+          p.stroke && !p.fill && !p.layer_name && p.source_paint_order &&
+            p.subpaths.size == 1 && p.subpaths.first.segments.size == 2 &&
+            p.subpaths.first.segments.last.type == :line
+        end
+        insets.each_value do |cover, rect|
+          order = cover.source_paint_order
+          next if later_fills.any? { |at, box| (at <=> order) == 1 && overlap?(rect, box) }
+          l,b,r,t = rect
+          dividers = lines.select do |line|
+            next unless (line.source_paint_order <=> order) == 1
+            a,z = line.subpaths.first.segments.last.points
+            (a[1] == z[1] && b < a[1] && a[1] < t && [a[0],z[0]].minmax == [l,r]) ||
+              (a[0] == z[0] && l < a[0] && a[0] < r && [a[1],z[1]].minmax == [b,t])
+          end
+          next unless dividers.size == 1
+          line = dividers.first
+          begin
+            clip = StrokeClipping.effective_bounds(line.source_stroke_clip, rect)
+            polygons = VectorStrokeFootprint.plan(line, line.subpaths.first.segments.last.points,
+              false, clip)[:polygons]
+            next if polygons.empty?
+            cells = PlanarRegionPartition.partition([{ :loops=>[[[l,b],[r,b],[r,t],[l,t]]] }],
+              polygons.map { |poly| { :loops=>[poly] } })
+            fills[cover.object_id] = cells.select { |cell| cell[:region] == :white }.map { |cell| cell[:loop] }
+            ink[line.object_id] = cells.select { |cell| cell[:region] == :ink }.map { |cell| cell[:loop] }
+          rescue VectorStrokeFootprint::Unsupported, StrokeClipping::Unsupported, PlanarRegionPartition::Error
+            next
+          end
+        end
+      end
+
       def prepare(paths, page)
         return paths unless StrokeClipping.finite_box?(page) && page[0]<page[2] && page[1]<page[3]
         grid = Hash.new { |h,k| h[k] = [] }
