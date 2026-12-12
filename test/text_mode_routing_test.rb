@@ -172,6 +172,7 @@ class TextModeRoutingTest < Minitest::Test
         stats = {:pipeline_performance => {}, :deliveries => []}
         opts = {:scale => 1.0}
         page_text_opts = opts
+        text_source = :external
         pct, path, page_num, text_items = '', 'fictional.pdf', 1, ['span:1']
         media_box = svg_page_box = [0, 0, 612, 792]
         crop_box = nil

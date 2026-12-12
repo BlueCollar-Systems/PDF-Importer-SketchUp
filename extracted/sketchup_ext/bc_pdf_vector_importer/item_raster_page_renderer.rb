@@ -8,7 +8,7 @@ module BlueCollarSystems
     module ItemRasterPageRenderer
       RENDERER = 'ghostscript_transparent_page_crop'.freeze
       # PDF's standard 14 fonts need not be embedded. Only these exact built-in
-      # Ghostscript font programs are accepted; a missing arbitrary font is not.
+      # Ghostscript font programs are expected without a fidelity warning.
       STANDARD_FONT_PROGRAMS = {
         'Courier' => 'NimbusMonoPS-Regular', 'Courier-Bold' => 'NimbusMonoPS-Bold',
         'Courier-Oblique' => 'NimbusMonoPS-Italic', 'Courier-BoldOblique' => 'NimbusMonoPS-BoldItalic',
@@ -18,6 +18,22 @@ module BlueCollarSystems
         'Times-Italic' => 'NimbusRoman-Italic', 'Times-BoldItalic' => 'NimbusRoman-BoldItalic',
         'Symbol' => 'StandardSymbolsPS', 'ZapfDingbats' => 'D050000L'
       }.freeze
+
+      # A font the PDF names but does not carry is drawn with a built-in face.
+      # Letter fonts keep the right characters in the right places; only the
+      # letter shapes, weight or slant change, so the page is delivered with a
+      # warning. Symbol, check-mark and barcode fonts do not: their codes would
+      # come out as ordinary letters.
+      SYMBOL_FONT_NAME = /symbol|ding|sorts|marlett|gdt|mt-?extra|barcode|code-?(?:39|93|128)|3of9|idautomation/i
+      SYMBOL_FAMILY_NAME = /\ASymbol(?:MT)?(?:[,-].*)?\z/
+      SYMBOL_PROGRAM = 'StandardSymbolsPS'.freeze
+      PICTURE_PROGRAM = 'D050000L'.freeze
+
+      def self.readable_replacement?(requested, rendered)
+        return false if STANDARD_FONT_PROGRAMS.key?(requested) || rendered == PICTURE_PROGRAM
+        return SYMBOL_FAMILY_NAME === requested if rendered == SYMBOL_PROGRAM
+        (SYMBOL_FONT_NAME =~ requested).nil?
+      end
 
       def self.arguments(executable, source, page, dpi, output)
         unless page.is_a?(Integer) && page > 0 && dpi.is_a?(Integer) && dpi > 0
@@ -97,20 +113,32 @@ module BlueCollarSystems
           message += ": #{detail}" unless detail.empty?
           fail_contract(message)
         end
-        # Do not certify a repaired, font-substituted, or otherwise warned render
-        # as complete merely because the process wrote a PNG and exited zero.
-        diagnostics = [run[:stdout], run[:stderr]].map(&:to_s).join("\n")
-        diagnostics = diagnostics.lines.reject do |line|
-          match = /\ALoading font ([^\r\n]+) \(or substitute\) from %rom%Resource\/Font\/([^\s]+)\s*\z/.match(line)
-          match && STANDARD_FONT_PROGRAMS[match[1]] == match[2]
-        end.join
-        if diagnostics =~ /\b(?:error|warning|unrecoverable|substitut\w*|repair\w*)\b/i
-          fail_contract('transparent item Raster renderer reported unverified PDF interpretation')
+        substitutions = []
+        [run[:stdout], run[:stderr]].each do |stream|
+          stream.to_s.each_line do |line|
+            match = /\ALoading font ([^\r\n]+) \(or substitute\) from %rom%Resource\/Font\/(\S+)\z/.match(line.chomp)
+            if match
+              requested, rendered = match.captures
+              next if STANDARD_FONT_PROGRAMS[requested] == rendered
+              if readable_replacement?(requested, rendered)
+                substitutions << [requested, rendered]
+                next
+              end
+              if SYMBOL_FONT_NAME =~ requested && !STANDARD_FONT_PROGRAMS.key?(requested)
+                fail_contract("this page uses the symbol font #{requested[0, 100]}, which is not in the PDF; " \
+                              "a replacement would show wrong symbols (#{line.strip[0, 300]})")
+              end
+            end
+            if line =~ /\b(?:error|warning|unrecoverable|substitut\w*|repair\w*)\b/i
+              fail_contract("transparent item Raster renderer reported unverified PDF interpretation: #{line.strip[0, 300]}")
+            end
+          end
         end
         output = plan[:output_path].to_s
         unless File.file?(output) && File.size(output) > 0
           fail_contract('transparent item Raster page PNG is missing or empty')
         end
+        substitutions.uniq.each { |requested, rendered| yield(requested, rendered) } if block_given?
         true
       end
 
