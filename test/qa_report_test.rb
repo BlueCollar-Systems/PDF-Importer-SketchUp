@@ -1089,14 +1089,23 @@ class QAReportTest < Minitest::Test
 
     assert_equal true, fidelity[:ready], fidelity[:errors].join(', ')
     assert_empty fidelity[:errors]
+    diagnostics = report[:extra][:diagnostics]
+    assert_equal 'image_only', diagnostics[:quality_level]
+    assert_includes diagnostics[:signals], 'page_raster_content_created'
+    refute_includes diagnostics[:signals], 'no_vector_geometry_created'
+    assert_includes report[:extra][:human_summary], '1 full-page image'
+    refute_includes report[:extra][:human_summary], 'Content review: empty'
+    assert_equal 0, report[:result][:text_entities]
 
     stats[:empty_page_source_inspections][0][
       :semantic_text_extraction_complete
     ] = false
-    false_proof = BlueCollarSystems::PDFVectorImporter::QAReport.build_from_stats(
+    invalid = BlueCollarSystems::PDFVectorImporter::QAReport.build_from_stats(
       'image-only.pdf', { text_mode: :text3d }, stats
-    )[:extra][:representation_fidelity]
-    assert_equal false, false_proof[:ready]
+    )[:extra]
+    assert_equal false, invalid[:representation_fidelity][:ready]
+    assert_equal 'empty', invalid[:diagnostics][:quality_level]
+    refute_includes invalid[:human_summary], '1 full-page image'
   end
 
   def test_inline_image_terminal_page_raster_is_a_valid_source_bound_delivery
