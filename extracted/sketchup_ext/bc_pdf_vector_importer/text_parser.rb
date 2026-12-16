@@ -523,12 +523,15 @@ module BlueCollarSystems
           if hit
             out << hit
           else
-            # Keep the location of an undefined high byte visible in a
-            # simple font. Neither guess WinAnsi nor silently shorten a
-            # measurement. Identity CMaps have a separate recovery path.
+            # An uncovered simple code can be part of a measurement. Show
+            # the gap and leave it out of the map so coverage stays false.
+            # Preserve the existing fallback for composite character codes.
             b = bytes.getbyte(i)
-            out << b.chr if b && b >= 32 && b <= 126
-            out << "\uFFFD" if b && b >= 128 && fmap[:simple_encoding]
+            if fmap[:simple_encoding] && (fmap[:has_to_unicode] || b >= 128)
+              out << "\uFFFD"
+            elsif b.between?(32, 126)
+              out << b.chr
+            end
             i += 1
           end
         end

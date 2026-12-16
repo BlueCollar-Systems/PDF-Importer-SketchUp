@@ -167,6 +167,80 @@ class TextShowAdvanceTest < Minitest::Test
     end
   end
 
+  def test_ascii_only_to_unicode_range_does_not_drop_winansi_half_inch
+    stream = "BT /F1 10 Tf 40 100 Td (10'-6\xBD\") Tj ET".b
+    font = '/Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R'
+    cmap = '1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <20> <7E> <0020> endbfrange'
+    with_pdf(stream, font, [SyntheticPdfBuilder.stream_object('', cmap)]) do |streams, maps|
+      [false, true].each do |strict|
+        item = parse(streams, maps, :strict_text_fidelity => strict).fetch(0)
+        assert_equal %q{10'-6½"}, item.text
+        assert_equal [{:raw_hex=>'3130272d36bd22'}], item.source_code_tokens
+        assert item.source_decode_complete
+      end
+    end
+  end
+
+  def test_partial_to_unicode_keeps_mapped_codes_and_uses_only_the_simple_fonts_encoding
+    stream = %q{BT /F1 10 Tf (10'-6\275") Tj 0 12 Td [<41> -278 <bd>] TJ ET}
+    cmap = SyntheticPdfBuilder.stream_object('', "2 beginbfchar\n<31> <0031>\n<41> <0037>\nendbfchar")
+    { '/WinAnsiEncoding' => '½', '/MacRomanEncoding' => 'Ω',
+      '<< /BaseEncoding /WinAnsiEncoding /Differences [189 /onequarter] >>' => '¼'
+    }.each do |encoding, fraction|
+      font = "/Subtype /Type1 /BaseFont /Helvetica /Encoding #{encoding} /ToUnicode 6 0 R"
+      with_pdf(stream, font, [cmap]) do |streams, maps|
+        [false, true].each do |strict|
+          items = parse(streams, maps, :strict_text_fidelity => strict)
+          assert_equal ["10'-6#{fraction}\"", "7 #{fraction}"], items.map(&:text)
+          assert items.all?(&:source_decode_complete)
+          assert_equal [{:raw_hex=>'3130272d36bd22'}], items.first.source_code_tokens
+          assert_equal [{:raw_hex=>'41'}, {:adjustment=>-278}, {:raw_hex=>'bd'}],
+                       items.last.source_code_tokens
+        end
+      end
+    end
+  end
+
+  def test_partial_to_unicode_unknown_code_is_visible_and_incomplete
+    cmap = SyntheticPdfBuilder.stream_object('', "1 beginbfchar\n<36> <0036>\nendbfchar")
+    stream = 'BT /F1 10 Tf <36bd36> Tj [<36> <bd> <36>] TJ ET'
+    ['/Subtype /TrueType', '/Subtype /Type1 /BaseFont /Helvetica-Custom',
+     '/Subtype /TrueType /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [189 /.notdef] >>'
+    ].each do |font|
+      with_pdf(stream, font + ' /ToUnicode 6 0 R', [cmap]) do |streams, maps|
+        [false, true].each do |strict|
+          items = parse(streams, maps, :strict_text_fidelity => strict)
+          assert_equal ["6\uFFFD6"] * 2, items.map(&:text)
+          refute items.any?(&:source_decode_complete)
+          assert_equal [{:raw_hex=>'36bd36'}], items.first.source_code_tokens
+          assert_nil items.first.glyph_code_raw
+        end
+      end
+    end
+  end
+
+  def test_unknown_difference_cannot_restore_a_plausible_but_wrong_digit
+    cmap = SyntheticPdfBuilder.stream_object('', "1 beginbfchar\n<31> <0031>\nendbfchar")
+    font = '/Subtype /TrueType /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [50 /.notdef] >>'
+    with_pdf('BT /F1 10 Tf (123) Tj ET', font + ' /ToUnicode 6 0 R', [cmap]) do |streams, maps|
+      item = parse(streams, maps).first
+      assert_equal "1\uFFFD3", item.text
+      refute item.source_decode_complete
+    end
+  end
+
+  def test_multi_byte_to_unicode_does_not_acquire_one_byte_fallbacks
+    cmap = SyntheticPdfBuilder.stream_object('', "1 beginbfchar\n<00bd> <0037>\nendbfchar")
+    font = '/Subtype /TrueType /Encoding /WinAnsiEncoding /ToUnicode 6 0 R'
+    with_pdf('BT /F1 10 Tf <00bd> Tj ET', font, [cmap]) do |streams, maps|
+      assert_equal [2], maps['F1'][:code_lengths]
+      refute maps['F1'][:map].key?([189].pack('C'))
+      item = parse(streams, maps).first
+      assert_equal '7', item.text
+      assert item.source_decode_complete
+    end
+  end
+
   def test_repaint_is_one_item_but_adjacent_digits_and_nearby_quantities_survive
     stream = 'BT /F1 10 Tf 10 20 Td (1) Tj (1) Tj 0 0 Td (1) Tj (1) Tj ' \
              '1 0 0 1 10.1 20 Tm (1) Tj 0 0 Td (2) Tj 0 0 Td (2) Tj ET'

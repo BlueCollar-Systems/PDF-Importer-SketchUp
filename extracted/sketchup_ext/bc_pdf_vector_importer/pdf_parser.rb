@@ -733,6 +733,15 @@ module BlueCollarSystems
           cmap = extract_font_to_unicode_map(font_ref)
           if cmap.nil? || !cmap[:map].is_a?(Hash) || cmap[:map].empty?
             cmap = simple_font_encoding_map(font_ref)
+          elsif cmap[:code_lengths] == [1]
+            # A ToUnicode range may cover only ASCII. Fill holes only for
+            # simple fonts, using their encoding after Differences. Never
+            # split composite codes or override an explicit Unicode value.
+            simple = simple_font_encoding_map(font_ref)
+            if simple
+              cmap = simple.merge(:map => simple[:map].merge(cmap[:map]),
+                                  :has_to_unicode => true)
+            end
           end
           metrics = PdfTextMetrics.for_font(self, font_ref)
           next unless cmap || metrics
@@ -1814,6 +1823,12 @@ module BlueCollarSystems
         @predefined_encodings[name] = map.freeze
       end
 
+      STANDARD_LATIN_FONTS = %w[
+        /Helvetica /Helvetica-Bold /Helvetica-Oblique /Helvetica-BoldOblique
+        /Courier /Courier-Bold /Courier-Oblique /Courier-BoldOblique
+        /Times-Roman /Times-Bold /Times-Italic /Times-BoldItalic
+      ].freeze
+
       # Only simple fonts use these encodings. A usable ToUnicode map takes
       # precedence, then Differences override only their own base codes.
       def simple_font_encoding_map(font_ref)
@@ -1825,8 +1840,9 @@ module BlueCollarSystems
         encoding = resolve_object(font_dict['/Encoding'])
         dictionary = to_dict(encoding)
         base = dictionary ? dictionary['/BaseEncoding'] : encoding
-        if !base && subtype == '/Type1' && !font_dict['/FontDescriptor'] &&
-            font_dict['/BaseFont'].to_s =~ %r{\A/(?:Helvetica|Courier|Times)(?:-[A-Za-z]+)?\z}
+        if !base && (!font_dict.key?('/Encoding') || dictionary) &&
+            subtype == '/Type1' && !font_dict['/FontDescriptor'] &&
+            STANDARD_LATIN_FONTS.include?(font_dict['/BaseFont'])
           base = '/StandardEncoding'
         end
         map = predefined_encoding(base)
