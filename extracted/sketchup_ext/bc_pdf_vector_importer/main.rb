@@ -1700,6 +1700,8 @@ module BlueCollarSystems
           :canonical_source_box => [x0, y0, x1, y1],
           :source_span_id => RepresentationFidelity.source_span_id(item),
           :source_text_sha256 => Digest::SHA256.hexdigest(item.text.to_s))
+        limit = ItemRasterSourceBounds.value(source_bounds, :max_crop_padding_points)
+        pad = [pad, limit].min if limit
         source_box = ItemRasterSourceBounds.requested_box!(
           source_bounds, media_box, page_rotation, pad)
       end

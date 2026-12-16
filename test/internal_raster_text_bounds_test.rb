@@ -99,6 +99,39 @@ class InternalRasterTextBoundsTest < Minitest::Test
     end
   end
 
+  def test_adjacent_identical_shows_keep_both_crops_when_only_padding_would_hit_a_peer
+    with_page('1 0 0 1 30 40 Tm (A) Tj (A) Tj', '/FirstChar 65 /Widths [470]') do |pdf, items, opts|
+      assert_equal 2, items.size
+      doc = document([[20,60], [24.7,60]])
+      crops = items.map do |item|
+        row = bounds(pdf, item, items, opts, doc)
+        crop = Importer.item_raster_crop_geometry(item, Media, 0, 150, 1.5, nil, row)
+        assert_raises(Importer::RepresentationFidelity::ContractError) do
+          Bounds.requested_box!(row, Media, 0, 1.5)
+        end
+        assert_equal row[:source_ink_box], Bounds.validate!(row)
+        assert_equal crop[:requested_source_box],
+          Bounds.requested_box!(row, Media, 0, crop[:source_crop_padding_points])
+        crop[:source_box]
+      end
+      # First ink ends at 33, second ink begins at 33.7. Include all of
+      # each glyph, but no neighbour ink, even after outward pixel rounding.
+      assert_operator crops[0][2], :>=, 33
+      assert_operator crops[0][2], :<, 33.7
+      assert_operator crops[1][0], :<=, 33.7
+      assert_operator crops[1][0], :>, 33
+    end
+  end
+
+  def test_exact_fake_bold_repaint_has_one_item_and_one_physical_glyph
+    with_page('30 40 Td (A) Tj 0 0 Td <41> Tj') do |pdf, items, opts|
+      assert_equal ['A'], items.map(&:text)
+      row = bounds(pdf, items.first, items, opts, document([[20,60], [20,60]]))
+      assert_equal [29, 40, 33, 44], Bounds.validate!(row)
+      assert_equal 1, row[:source_placements].size
+    end
+  end
+
   def test_missing_svg_or_source_width_never_supplies_an_estimated_box
     with_page('1 0 0 1 30 40 Tm (AB) Tj', '', 'TrainingFont') do |pdf, items, opts|
       [{}, document([[20,60],[25,60]])].each do |doc|

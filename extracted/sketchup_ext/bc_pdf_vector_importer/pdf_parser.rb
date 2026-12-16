@@ -6,6 +6,7 @@
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
 require 'zlib'
+require_relative 'pdf_text_metrics'
 require File.join(File.dirname(__FILE__), 'pdf_color_space')
 
 module BlueCollarSystems
@@ -705,9 +706,10 @@ module BlueCollarSystems
       end
 
       # ---------------------------------------------------------------
-      # Return ToUnicode font maps for a page keyed by font resource name
+      # Return page font maps keyed by font resource name
       # (example keys: "/F5", "F5"). Each value is:
-      #   { map: { byte_string => utf8_string }, code_lengths: [2,1] }
+      #   { map: { byte_string => utf8_string }, code_lengths: [2,1], metrics: ... }
+      # A font can supply metrics even without a character map.
       # ---------------------------------------------------------------
       def page_font_maps(page_num)
         return {} if page_num < 1 || page_num > @page_count
@@ -730,9 +732,11 @@ module BlueCollarSystems
         font_dict.each do |font_name, font_ref|
           cmap = extract_font_to_unicode_map(font_ref)
           if cmap.nil? || !cmap[:map].is_a?(Hash) || cmap[:map].empty?
-            cmap = simple_font_difference_map(font_ref)
+            cmap = simple_font_encoding_map(font_ref)
           end
-          next unless cmap && cmap[:map].is_a?(Hash) && !cmap[:map].empty?
+          metrics = PdfTextMetrics.for_font(self, font_ref)
+          next unless cmap || metrics
+          cmap = (cmap || {}).merge(:metrics => metrics)
 
           key = font_name.to_s
           maps[key] = cmap
@@ -1770,23 +1774,67 @@ module BlueCollarSystems
       # ---------------------------------------------------------------
       # Font / ToUnicode extraction
       # ---------------------------------------------------------------
-      # A simple font can remap character codes with /Encoding /Differences
-      # and give no /ToUnicode. The names in that array are the PDF's own
-      # statement of which glyph each code draws. Codes the array does not
-      # mention stay on the ordinary byte fallback.
-      def simple_font_difference_map(font_ref)
+      # SketchUp's embedded Ruby need not ship the Windows/Mac transcoders.
+      # Index the predefined PDF single-byte encodings directly. In particular,
+      # BD is onehalf in WinAnsi but NOT in MacRoman or StandardEncoding.
+      WIN_ANSI_80 = "€•‚ƒ„…†‡ˆ‰Š‹Œ•Ž••‘’“”•–—˜™š›œ•žŸ".freeze
+      MAC_ROMAN_80 = (
+        "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü" \
+        "†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø" \
+        "¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄¤‹›ﬁﬂ" \
+        "‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\uF8FFÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
+      ).freeze
+      STANDARD_A0 = (
+        " ¡¢£⁄¥ƒ§¤'“«‹›ﬁﬂ –†‡· ¶•‚„”»…‰ ¿" \
+        " `´ˆ˜¯˘˙¨ ˚¸ ˝˛ˇ—               " \
+        " Æ ª    ŁØŒº     æ   ı  łøœß    "
+      ).freeze
+
+      def predefined_encoding(name)
+        @predefined_encodings ||= {}
+        return @predefined_encodings[name] if @predefined_encodings.key?(name)
+        values = {}
+        (32..126).each { |code| values[code] = code.chr }
+        case name
+        when '/WinAnsiEncoding'
+          values[127] = '•'
+          WIN_ANSI_80.each_char.with_index { |char, i| values[128 + i] = char }
+          (160..255).each { |code| values[code] = [code].pack('U') }
+          values[160], values[173] = ' ', '-'
+        when '/MacRomanEncoding'
+          MAC_ROMAN_80.each_char.with_index { |char, i| values[128 + i] = char }
+        when '/StandardEncoding'
+          values[39], values[96] = '’', '‘'
+          STANDARD_A0.each_char.with_index { |char, i| values[160 + i] = char unless char == ' ' }
+        else
+          return {}
+        end
+        map = {}
+        values.each { |code, char| map[[code].pack('C')] = char }
+        @predefined_encodings[name] = map.freeze
+      end
+
+      # Only simple fonts use these encodings. A usable ToUnicode map takes
+      # precedence, then Differences override only their own base codes.
+      def simple_font_encoding_map(font_ref)
         font_dict = to_dict(resolve_object(font_ref))
         return nil unless font_dict.is_a?(Hash)
         subtype = font_dict['/Subtype'].to_s
         return nil unless ['/Type1', '/MMType1', '/TrueType', '/Type3'].include?(subtype)
 
         encoding = resolve_object(font_dict['/Encoding'])
-        encoding = to_dict(encoding)
-        return nil unless encoding.is_a?(Hash)
-        diffs = encoding['/Differences']
-        return nil unless diffs.is_a?(Array) && !diffs.empty?
-
-        map = {}
+        dictionary = to_dict(encoding)
+        base = dictionary ? dictionary['/BaseEncoding'] : encoding
+        if !base && subtype == '/Type1' && !font_dict['/FontDescriptor'] &&
+            font_dict['/BaseFont'].to_s =~ %r{\A/(?:Helvetica|Courier|Times)(?:-[A-Za-z]+)?\z}
+          base = '/StandardEncoding'
+        end
+        map = predefined_encoding(base)
+        diffs = dictionary && resolve_object(dictionary['/Differences'])
+        unless diffs.is_a?(Array)
+          return { :map => map, :code_lengths => [1], :simple_encoding => true }
+        end
+        map = map.dup
         code = 0
         diffs.each do |entry|
           text = entry.to_s.strip
@@ -1796,13 +1844,17 @@ module BlueCollarSystems
           end
           name = text.sub(/\A\//, '')
           utf8 = glyph_name_to_utf8(name)
-          if utf8 && code >= 0 && code <= 255
-            map[[code].pack('C')] = utf8
+          if code >= 0 && code <= 255
+            key = [code].pack('C')
+            if utf8
+              map[key] = utf8
+            else
+              map.delete(key)
+            end
           end
           code += 1
         end
-        return nil if map.empty?
-        { :map => map, :code_lengths => [1] }
+        { :map => map, :code_lengths => [1], :simple_encoding => true }
       rescue StandardError => e
         Logger.warn("PdfParser", "encoding differences failed: #{e.message}")
         nil

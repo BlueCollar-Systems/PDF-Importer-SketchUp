@@ -5,6 +5,8 @@
 #
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
+require_relative 'pdf_text_metrics'
+
 module BlueCollarSystems
   module PDFVectorImporter
     class TextParser
@@ -55,12 +57,10 @@ module BlueCollarSystems
         @font_maps = {}
         @ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
         @gs_stack = []
-        # Strict mode keeps raw text spans as close to source as possible.
-        # Default remains false to preserve legacy behavior.
         @strict_text_fidelity = !!opts[:strict_text_fidelity]
-        # Optional: disable run-merge heuristics (useful for text3d placement
-        # where keeping native spans avoids accidental cross-label concatenation).
-        @merge_text_runs = opts.key?(:merge_text_runs) ? !!opts[:merge_text_runs] : true
+        # Keep independent source operations by default. Legacy run merging
+        # changes their content and placement, so require an explicit request.
+        @merge_text_runs = !!opts[:merge_text_runs]
         @ocg_map = ocg_map.is_a?(Hash) ? ocg_map : {}
         @mc_layer_stack = []
         @current_ocg_layer = nil
@@ -89,6 +89,8 @@ module BlueCollarSystems
 
       def parse
         @text_items = []
+        @seen_shows = {}
+        @glyph_code_spans = []
 
         # PDF 32000-1 7.8.2: a page's content streams "shall be concatenated to
         # form a single stream", so the graphics state carries ACROSS the
@@ -121,27 +123,13 @@ module BlueCollarSystems
           extract_text_from_stream(stream)
         end
 
-        # Post-process text items.
-        if @strict_text_fidelity
-          # Keep exact extracted spans; only remove exact duplicates.
+        # Neither approximate overlap nor the number of neighbours proves
+        # redundancy. Only exact re-paints are folded, at emission time.
+        text_step_pulse
+        if @merge_text_runs && !@strict_text_fidelity
+          @text_items = merge_text_runs(@text_items)
           text_step_pulse
-          @text_items = dedupe_text_items(@text_items)
-          text_step_pulse
-        else
-          # Reconstruct stacked fractions before run-merge so slash forms survive.
-          @text_items = reconstruct_fractions(@text_items)
-          text_step_pulse
-          if @merge_text_runs
-            @text_items = merge_text_runs(@text_items)
-            text_step_pulse
-            @text_items = fix_merged_fractions(@text_items)
-            text_step_pulse
-          end
-          @text_items = dedupe_text_items(@text_items)
-          text_step_pulse
-          @text_items = quality_filter(@text_items)
-          text_step_pulse
-          @text_items = suppress_overlaps(@text_items)
+          @text_items = fix_merged_fractions(@text_items)
           text_step_pulse
         end
         @text_items
@@ -310,29 +298,13 @@ module BlueCollarSystems
                   tm = tlm.dup
                 end
                 raw = strs.last || hexs.last
-                if op != 'T*' && raw
-                  begin_show_operation
-                  @source_show_operand = raw
-                  @source_show_operator = op
-                  text = decode_text_operand(raw, font_name)
-                  emit_text(
-                    text, tm, font_size, font_name, @last_decode_complete
-                  ) if readable_text?(text)
-                end
+                tm = show_text(op, raw, tm, font_size, font_name) if op != 'T*' && raw
               end
 
             when 'TJ'
-              # Show text with individual glyph positioning (array)
               if in_text
-                begin_show_operation
-                arr_token = operand_stack.find { |t| t[:type] == :array }
-                if arr_token
-                  @source_show_operand = arr_token[:value]; @source_show_operator = op
-                  text = extract_tj_text(arr_token[:value], font_name)
-                  emit_text(
-                    text, tm, font_size, font_name, @last_decode_complete
-                  ) if readable_text?(text)
-                end
+                array = operand_stack.find { |t| t[:type] == :array }
+                tm = show_text(op, array[:value], tm, font_size, font_name) if array
               end
 
             when 'BDC'
@@ -369,9 +341,37 @@ module BlueCollarSystems
         @in_text = in_text
       end
 
+      # A show consumes text space even when decoding produces no characters
+      # (for example a numeric-only TJ). Never move the line matrix here.
+      def show_text(op, raw, tm, font_size, font_name)
+        begin_show_operation
+        @source_show_operand = raw
+        @source_show_operator = op
+        text = op == 'TJ' ? extract_tj_text(raw, font_name) : decode_text_operand(raw, font_name)
+        advance = font_metrics(font_name).advance(@pending_source_code_tokens, font_size, @source_text_state)
+        if readable_text?(text)
+          emit_text(text, tm, font_size, font_name, @last_decode_complete, advance)
+        end
+        multiply_matrix([1, 0, 0, 1, advance, 0], tm)
+      end
+
+      def font_metrics(font_name)
+        font = @font_maps[font_name] || @font_maps[font_name.to_s.sub(/\A\//, '')]
+        metrics = font[:metrics] if font.is_a?(Hash)
+        metrics || PdfTextMetrics::UNKNOWN
+      end
+
       def emit_text(text, tm, font_size, font_name,
-                    source_decode_complete = false)
+                    source_decode_complete = false, advance = nil)
         text_matrix = multiply_matrix(tm, @ctm)
+        # Fake bold repaints the same codes at exactly the same transform.
+        # Never round positions or fold adjacent shows with zero advance.
+        if advance && !advance.zero?
+          key = [text_matrix, font_name, font_size, @source_text_state.dup,
+                 @pending_source_code_tokens, @current_ocg_layer]
+          return if @seen_shows[key]
+          @seen_shows[key] = true
+        end
         # Extract position and rotation from text matrix
         x = text_matrix[4]
         y = text_matrix[5]
@@ -499,7 +499,8 @@ module BlueCollarSystems
         return nil unless font_name && bytes && !bytes.empty?
 
         fmap = @font_maps[font_name.to_s] || @font_maps[font_name.to_s.sub(/\A\//, '')]
-        return nil unless fmap.is_a?(Hash) && fmap[:map].is_a?(Hash) && !fmap[:map].empty?
+        return nil unless fmap.is_a?(Hash) && fmap[:map].is_a?(Hash) &&
+          (fmap[:simple_encoding] || !fmap[:map].empty?)
 
         code_lengths = (fmap[:code_lengths] || [1]).map(&:to_i).select { |n| n > 0 }.uniq.sort.reverse
         code_lengths = [1] if code_lengths.empty?
@@ -522,9 +523,12 @@ module BlueCollarSystems
           if hit
             out << hit
           else
-            # Unknown codepoint: keep printable ASCII only as conservative fallback.
+            # Keep the location of an undefined high byte visible in a
+            # simple font. Neither guess WinAnsi nor silently shorten a
+            # measurement. Identity CMaps have a separate recovery path.
             b = bytes.getbyte(i)
             out << b.chr if b && b >= 32 && b <= 126
+            out << "\uFFFD" if b && b >= 128 && fmap[:simple_encoding]
             i += 1
           end
         end
@@ -560,303 +564,16 @@ module BlueCollarSystems
 
       def clean_text(text)
         return "" unless text
-        t = text.to_s.encode(Encoding::UTF_8, Encoding::BINARY, invalid: :replace, undef: :replace, replace: '')
+        t = preserve_decoded_text(text)
         t = t.gsub(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/, '')
         t = t.gsub(/[[:space:]]+/, ' ').strip
         t
       end
 
-      DIMENSION_PATTERN = /\A[-+±]?\s*[Øø⌀\u2300\u00D8\u00F8\u2205]?\s*(?:\(?\d+\)?\s*[-xX@*]?\s*)?[Øø⌀\u2300\u00D8\u00F8\u2205]?\s*(?:\d+['′](?:[-_\s]*\d+(?:[-_\s]\d+\/\d+|\/\d+)?(?:\.\d+)?["″']?)?|\d+(?:[-_\s]\d+\/\d+|\/\d+)(?:["″']|mm|cm|in|ft|ga|GA)?|\d+(?:\.\d+)?(?:["″']|mm|cm|in|ft|ga|GA|deg|°)?)\s*[Øø⌀\u2300\u00D8\u00F8\u2205]?(?:\s*[-xX=]\s*[-+±]?\s*[Øø⌀\u2300\u00D8\u00F8\u2205]?(?:\d+['′](?:[-_\s]*\d+(?:[-_\s]\d+\/\d+|\/\d+)?(?:\.\d+)?["″']?)?|\d+(?:[-_\s]\d+\/\d+|\/\d+)(?:["″']|mm|cm|in|ft)?|\d+(?:\.\d+)?(?:["″']|mm|cm|in|ft|deg|°)?))*(?:\s*(?:DIA|dia|THK|thk|PL|pl|TYP|typ|MAX|max|MIN|min|R|r|REF|ref|CLR|clr|O\.?C\.?)\.?)?\z/i
-
       def readable_text?(text)
-        raw = text.to_s
-        return false if raw.empty?
-        return true if @strict_text_fidelity
-
-        t = clean_text(raw)
-        # String normalization is not physical evidence that a source glyph
-        # has no ink. Keep semantic-only spans for explicit reconciliation.
-        return true if t.empty?
-        return false if t.length > 200
-
-        compact = t.gsub(/\s+/, '')
-        return false if compact.empty?
-        return false if compact =~ /\d{10,}/
-        return false if compact =~ /\A[.\-*\/]+\z/
-        return false if compact.include?('.-') || compact.include?('-.') || compact.include?('//')
-
-        letters = compact.count('A-Za-z').to_f
-        total = compact.length.to_f
-        letter_ratio = total > 0 ? letters / total : 0.0
-
-        # Normal words / part marks / callouts.
-        return true if letter_ratio >= 0.15
-        return true if compact =~ /\A[A-Za-z0-9#@Øø⌀°±\(\)][A-Za-z0-9_\-:\/\.\#\(\)\+\@\*"\'″′°±Øø⌀&]{0,40}\z/
-
-        # Dimension-like numeric text.
-        return true if t =~ DIMENSION_PATTERN
-        return true if compact =~ /\A\d+[-xX]\d+(?:\/\d+)?\z/
-
-        false
-      end
-
-      def quality_filter(items)
-        return items if items.empty?
-
-        meaningful = items.count do |it|
-          raw_it = it.text.to_s
-          txt = raw_it.gsub(/\s+/, '')
-          txt =~ /[A-Za-z]/ ||
-            raw_it =~ DIMENSION_PATTERN ||
-            txt =~ /\A\d+[-xX]\d+(?:\/\d+)?\z/
-        end
-
-        low_info = items.count do |it|
-          txt = it.text.to_s.gsub(/\s+/, '')
-          txt.length <= 1 || txt =~ /\A[.\-*\/]+\z/
-        end
-
-        # If a page is mostly low-information tokens, suppress text on that page.
-        if items.length >= 80 && meaningful < 10 && (low_info.to_f / items.length) > 0.70
-          return []
-        end
-
-        # In dense CAD sheets, tiny one-character tokens create unreadable clutter.
-        # Keep larger callouts and multi-char dimensions while dropping micro-noise.
-        one_char_small = items.select do |it|
-          txt = it.text.to_s.gsub(/\s+/, '')
-          txt.length <= 1 && it.font_size.to_f <= 12.5
-        end
-        if items.length >= 200 && (one_char_small.length.to_f / items.length) > 0.40
-          filtered = items.reject do |it|
-            txt = it.text.to_s.gsub(/\s+/, '')
-            txt.length <= 1 && it.font_size.to_f <= 12.5
-          end
-          return filtered unless filtered.empty?
-        end
-
-        items
-      end
-
-      # Remove text items whose bounding boxes overlap a larger/more informative
-      # neighbour. Also cleans fraction residue and thins overcrowded areas.
-      def suppress_overlaps(items)
-        return items if items.length < 2
-
-        # Build approximate bounding boxes: [x0, y0, x1, y1]
-        bboxes = items.map do |it|
-          w = estimate_text_width(it.text, it.font_size)
-          h = it.font_size.to_f * 1.2
-          x0 = it.x.to_f
-          y0 = it.y.to_f - h * 0.2
-          [x0, y0, x0 + w, y0 + h]
-        end
-
-        drop = Array.new(items.length, false)
-
-        # ── Pass 1: Fraction residue cleanup ──
-        # Drop stacked numerator/denominator digits that survived reconstruction.
-        # CRITICAL: only drop digits that are VERTICALLY offset from the fraction
-        # (actual stacked residue). Digits to the LEFT are whole-number parts
-        # of the dimension (e.g., "3" in "3 15/16") and must be kept.
-        items.each_with_index do |frac_item, fi|
-          next if drop[fi]
-          next unless frac_item.text =~ /\d+\/\d+/
-          fb = bboxes[fi]
-          frac_cx = (fb[0] + fb[2]) / 2.0
-          frac_cy = (fb[1] + fb[3]) / 2.0
-          frac_h = fb[3] - fb[1]
-
-          items.each_with_index do |digit, di|
-            next if di == fi || drop[di]
-            next unless digit.text =~ /\A\d{1,2}\z/
-            dcx = (bboxes[di][0] + bboxes[di][2]) / 2.0
-            dcy = (bboxes[di][1] + bboxes[di][3]) / 2.0
-
-            # Only drop if vertically offset (above or below the fraction)
-            # NOT if horizontally adjacent (that's a whole number like "3" in "3 15/16")
-            dy = (dcy - frac_cy).abs
-            dx = (dcx - frac_cx).abs
-
-            # Must be vertically stacked: significant Y offset, small X offset
-            is_stacked = dy > frac_h * 0.3 && dx < frac_item.font_size.to_f * 1.5
-
-            if is_stacked
-              # Verify the digit matches the fraction's numerator or denominator
-              d_val = digit.text.to_i
-              frac_parts = frac_item.text.scan(/(\d+)\/(\d+)/).flatten.map(&:to_i)
-              if frac_parts.include?(d_val)
-                drop[di] = true
-              end
-            end
-          end
-        end
-
-        # ── Pass 2: Drop lone single-char digits truly overlapping multi-char items ──
-        # Very conservative: tight bbox overlap only, and never drop digits
-        # that could be whole-number parts of dimensions.
-        # Fraction locations are collected once. Searching them inside every
-        # pair made a full beam table take about a minute.
-        fraction_points = []
-        items.each_with_index do |item, idx|
-          next if drop[idx]
-          next unless item.text =~ /\d+\/\d+/
-          fraction_points << [item.x.to_f, item.y.to_f]
-        end
-        digit_near_fraction = {}
-        items.each_with_index do |item, idx|
-          next if drop[idx]
-          txt = item.text.to_s.gsub(/\s/, '')
-          next unless txt.length == 1 && txt =~ /\d/
-          reach = item.font_size.to_f * 5
-          reach2 = reach * reach
-          sx = item.x.to_f
-          sy = item.y.to_f
-          digit_near_fraction[idx] = fraction_points.any? do |fx, fy|
-            dx = fx - sx
-            dy = fy - sy
-            (dx * dx) + (dy * dy) < reach2
-          end
-        end
-        items.each_with_index do |multi, mi|
-          next if drop[mi]
-          mt = multi.text.to_s.gsub(/\s/, '')
-          next if mt.length < 3
-          next if mt =~ /\d+\/\d+/  # don't eat digits near fractions
-          mb = bboxes[mi]
-          pad = multi.font_size.to_f * 0.3  # very tight — truly on top
-
-          items.each_with_index do |single, si|
-            next if si == mi || drop[si]
-            txt = single.text.to_s.gsub(/\s/, '')
-            next unless txt.length == 1 && txt =~ /\d/
-
-            # Never drop a digit if there's any fraction item nearby —
-            # it's likely "3" in "3 15/16" or "2" in "R 2 1/2"
-            next if digit_near_fraction[si]
-
-            scx = (bboxes[si][0] + bboxes[si][2]) / 2.0
-            scy = (bboxes[si][1] + bboxes[si][3]) / 2.0
-            if scx >= mb[0] - pad && scx <= mb[2] + pad &&
-               scy >= mb[1] - pad && scy <= mb[3] + pad
-              drop[si] = true
-            end
-          end
-        end
-
-        # ── Pass 3: General overlap — keep the more informative item ──
-        # Uses a spatial grid for O(n) average performance instead of O(n^2).
-        # But never drop a digit adjacent to a fraction.
-        overlap_cell = 30.0  # grid cell size in PDF points
-        grid = {}
-        items.each_with_index do |_item, idx|
-          next if drop[idx]
-          bb = bboxes[idx]
-          cx0 = (bb[0] / overlap_cell).floor
-          cy0 = (bb[1] / overlap_cell).floor
-          cx1 = (bb[2] / overlap_cell).floor
-          cy1 = (bb[3] / overlap_cell).floor
-          (cx0..cx1).each do |cx|
-            (cy0..cy1).each do |cy|
-              key = (cx << 16) | (cy & 0xFFFF)
-              (grid[key] ||= []) << idx
-            end
-          end
-        end
-
-        checked = {}
-        grid.each_value do |cell_indices|
-          cell_indices.each do |i|
-            next if drop[i]
-            ab = bboxes[i]
-            a = items[i]
-
-            cell_indices.each do |j|
-              next if j <= i || drop[j]
-              pair = (i << 20) | j
-              next if checked[pair]
-              checked[pair] = true
-
-              bb = bboxes[j]
-              b = items[j]
-
-              next if ab[2] < bb[0] || bb[2] < ab[0] ||
-                      ab[3] < bb[1] || bb[3] < ab[1]
-
-              ox = [0, [ab[2], bb[2]].min - [ab[0], bb[0]].max].max
-              oy = [0, [ab[3], bb[3]].min - [ab[1], bb[1]].max].max
-              overlap = ox * oy
-              area_a = [(ab[2] - ab[0]) * (ab[3] - ab[1]), 0.001].max
-              area_b = [(bb[2] - bb[0]) * (bb[3] - bb[1]), 0.001].max
-              min_area = [area_a, area_b].min
-
-              next unless (overlap / min_area) > 0.30
-
-              a_is_digit = a.text.to_s =~ /\A\d{1,2}\z/
-              b_is_digit = b.text.to_s =~ /\A\d{1,2}\z/
-              a_is_frac = a.text.to_s =~ /\d+\/\d+/
-              b_is_frac = b.text.to_s =~ /\d+\/\d+/
-              next if (a_is_digit && b_is_frac) || (b_is_digit && a_is_frac)
-
-              score_a = a.text.to_s.length + (a.text =~ /[A-Za-z]/ ? 5 : 0) +
-                         (a.text =~ /\d+\/\d+/ ? 3 : 0)
-              score_b = b.text.to_s.length + (b.text =~ /[A-Za-z]/ ? 5 : 0) +
-                         (b.text =~ /\d+\/\d+/ ? 3 : 0)
-              if score_a >= score_b
-                drop[j] = true
-              else
-                drop[i] = true
-                break
-              end
-            end
-          end
-        end
-
-        # ── Pass 4: Density thinning ──
-        # Thin truly overcrowded areas but protect dimensions and part marks
-        surviving = []
-        items.each_with_index { |it, i| surviving << [it, bboxes[i], i] unless drop[i] }
-
-        if surviving.length > 100
-          cell_size = 60.0
-          cells = {}
-          surviving.each do |it, bb, idx|
-            cx = (bb[0] / cell_size).floor
-            cy = (bb[1] / cell_size).floor
-            key = [cx, cy]
-            cells[key] ||= []
-            cells[key] << [it, idx]
-          end
-
-          cells.each do |_, group|
-            next if group.length <= 5
-            ranked = group.sort_by do |it, _|
-              txt = it.text.to_s
-              score = txt.length
-              score += 20 if txt =~ /[A-Za-z]{2,}/
-              score += 15 if txt =~ /\d+\/\d+/
-              score += 15 if txt =~ /\d+['-]/
-              score += 10 if txt =~ /SECTION|DETAIL|MITER|PIPE|GALV/i
-              -score
-            end
-            ranked[5..-1].each do |it, idx|
-              txt = it.text.to_s
-              # Protect critical text
-              next if txt =~ /\d+\/\d+/
-              next if txt =~ /\d+['']\s*[-–]?\s*\d/
-              next if txt =~ /\b[mp]\d{3,}/i
-              next if txt =~ /SECTION|DETAIL/i
-              drop[idx] = true
-            end
-          end
-        end
-
-        result = []
-        items.each_with_index { |it, i| result << it unless drop[i] }
-        result
-      rescue StandardError => e
-        Logger.warn("TextParser", "suppress_overlaps failed: #{e.message}")
-        items
+        # Short quantities, long identifiers, punctuation and even whitespace
+        # may all be painted. Content heuristics are not a visibility test.
+        !text.to_s.empty?
       end
 
       def merge_text_runs(items)
@@ -1079,33 +796,6 @@ module BlueCollarSystems
         (item.y.to_f * cos_t) - (item.x.to_f * sin_t)
       end
 
-      def dedupe_text_items(items)
-        return items if items.length < 2
-
-        seen = {}
-        out = []
-        items.each do |it|
-          raw = it.text.to_s
-          next if raw.empty?
-          txt = @strict_text_fidelity ? raw : clean_text(raw)
-          txt = raw if txt.empty?
-          key = [
-            txt,
-            (it.x.to_f * 2.0).round / 2.0,
-            (it.y.to_f * 2.0).round / 2.0,
-            (it.font_size.to_f * 2.0).round / 2.0,
-            (it.angle.to_f * 2.0).round / 2.0
-          ]
-          next if seen[key]
-          seen[key] = true
-          out << it
-        end
-        out
-      rescue StandardError => e
-        Logger.warn("TextParser", "deduplicate_text failed: #{e.message}")
-        items
-      end
-
       def save_graphics_state(font_name = @font_name, font_size = @font_size)
         @font_name = font_name
         @font_size = font_size
@@ -1288,17 +978,28 @@ module BlueCollarSystems
         end
         text = ""
         complete = !chunks.empty?
+        adjustment = 0.0
         chunks.each do |chunk|
           if chunk[:type] == :number
             @pending_source_code_tokens << { :adjustment => chunk[:value].to_f }
+            adjustment += chunk[:value].to_f
             next
           end
           decoded = decode_text_operand(chunk[:value], font_name)
           complete = false unless @last_decode_complete == true
+          next if decoded.empty?
+          # A producer may position the next word with TJ instead of a
+          # space glyph. The inferred separator is semantic only: the raw
+          # token and pen advance already include the full adjustment.
+          if adjustment < 0 && !text.empty? && text !~ /[[:space:]]\z/ &&
+              decoded !~ /\A[[:space:]]/ && font_metrics(font_name).word_gap?(adjustment)
+            text << ' '
+          end
+          adjustment = 0.0
           text << decoded
         end
         @last_decode_complete = complete
-        @strict_text_fidelity ? text : clean_text(text)
+        text
       end
 
       # ---------------------------------------------------------------
