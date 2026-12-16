@@ -17,6 +17,14 @@ module BlueCollarSystems
         private
         def handle_operator(op, operands)
           raise Unsupported, "unsupported tile operator #{op}" unless OPERATORS.include?(op)
+          if op == 'd'
+            # The general parser coerces unknown array members to zero. A
+            # malformed gap must never become a continuous band of paint.
+            unless operands.map { |t| t[:type] } == [:array, :number] &&
+                   operands.first[:value][1...-1].split.all? { |n| n =~ PdfColorSpace::NUMBER }
+              raise Unsupported, 'invalid tile dash operands'
+            end
+          end
           super
         end
       end
@@ -47,7 +55,8 @@ module BlueCollarSystems
         if paths.inject(0) { |count,path| count + path.subpaths.size } > 1024
           raise Unsupported, 'pattern cell contour budget exceeded'
         end
-        marks = paths.flat_map { |path| cell_marks(path, bbox) }
+        dash_budget = { :remaining => MAX_MARKS }
+        marks = paths.flat_map { |path| cell_marks(path, bbox, dash_budget) }
         { :bbox=>bbox, :step=>step, :matrix=>matrix, :marks=>marks }
       end
 
@@ -93,7 +102,32 @@ module BlueCollarSystems
         halves.flatten(1)
       end
 
-      def cell_marks(path, bbox)
+      def stroke_polygons(stroke, sub, line, clip, dash_budget)
+        dash = stroke.dash_pattern
+        if !dash || dash.first.empty?
+          return Paint.plan(stroke, line, sub.closed, clip, sub.source_point_stroke)[:polygons]
+        end
+        if sub.closed || line.size != 2 || sub.segments.map(&:type) != [:move, :line]
+          raise Unsupported, 'dashed tile stroke requires a single straight segment per subpath'
+        end
+
+        # Walk the full segment in its original stroke metric, including the
+        # prefix outside the cell. Clip the painted width and caps afterwards.
+        runs = StrokeClipping.visible_segments(line, false, VisiblePaint.bounds(line), dash, stroke.ctm)
+        cost = stroke.line_cap == 1 ? 1 + 2 * Paint::ROUND_SEGMENTS : 1
+        dash_budget[:remaining] -= runs.size * cost
+        raise Unsupported, 'tile dash budget exceeded' if dash_budget[:remaining] < 0
+        solid = stroke.dup
+        solid.dash_pattern = nil
+        runs.flat_map do |pair|
+          pieces = Paint.plan(solid, pair, false, clip)[:polygons]
+          # A single clipped capsule is convex. Collapse only its own cap
+          # triangles so the host gets one face per dash and retains the gaps.
+          pieces.size > 1 ? [convex_hull(pieces.flatten(1))] : pieces
+        end
+      end
+
+      def cell_marks(path, bbox, dash_budget = { :remaining => MAX_MARKS })
         clip = StrokeClipping.effective_bounds(path.source_fill_clip || path.source_stroke_clip, bbox)
         return [] if clip == :empty
         outlines = path.subpaths.map { |sub| points(sub) }
@@ -116,7 +150,7 @@ module BlueCollarSystems
             bounds << box
           end
           polygons = if path.stroke
-                       Paint.plan(stroke, loop, sub.closed, clip, sub.source_point_stroke)[:polygons]
+                       stroke_polygons(stroke, sub, loop, clip, dash_budget)
                      else
                        []
                      end

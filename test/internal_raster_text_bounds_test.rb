@@ -43,6 +43,25 @@ class InternalRasterTextBoundsTest < Minitest::Test
       rotation, opts, doc)
   end
 
+  def test_cutlist_rows_follow_pdf_leading_and_retain_hex_quote_operands
+    stream = %q{18 TL 1 0 0 1 30 85 Tm (AB) Tj T* (BA) Tj <4141> ' 1 0.5 <4242> "}
+    with_page(stream, '/Encoding /WinAnsiEncoding') do |pdf, items, opts|
+      # Independent Helvetica pen positions in the displayed MediaBox.
+      doc = document([[20,15],[26.67,15], [20,33],[26.67,33],
+                      [20,51],[26.67,51], [20,69],[27.17,69]])
+      assert_equal %w[AB BA AA BB], items.map(&:text)
+      assert_equal [85, 67, 49, 31], items.map(&:y)
+      assert_equal ['Tj', 'Tj', "'", '"'], items.map(&:source_show_operator)
+      assert_equal ['<4141>', '<4242>'], items.last(2).map(&:source_show_operand)
+      assert_equal 1.0, items.last.source_text_state[:word_spacing]
+      items.each_with_index do |item, i|
+        row = bounds(pdf, item, items, opts, doc)
+        assert_equal [2*i, 2*i+1], row[:source_placements].map { |p| p[:placement_index] }
+        assert_equal 85 - 18*i, Bounds.validate!(row)[1]
+      end
+    end
+  end
+
   def test_tj_adjustment_and_overhang_use_observations_not_a_nominal_word_box
     with_page('1 0 0 1 30 40 Tm [(A) 100 (B)] TJ') do |pdf, items, opts|
       item = items.fetch(0)

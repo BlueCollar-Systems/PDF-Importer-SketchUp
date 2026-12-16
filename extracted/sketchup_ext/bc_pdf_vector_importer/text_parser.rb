@@ -109,6 +109,9 @@ module BlueCollarSystems
         @font_size = 12.0
         @font_name = ""
         @in_text = false
+        # Leading moves the line matrix. Keep it separate from the per-glyph
+        # text state recorded in the zero-ink evidence.
+        @leading = 0.0
         @source_text_state = { :char_spacing => 0.0, :word_spacing => 0.0,
           :horizontal_scale => 1.0, :rise => 0.0, :render_mode => 0 }
 
@@ -282,42 +285,40 @@ module BlueCollarSystems
                 tlm = tm.dup
               end
 
-            when 'Td'
-              # Move text position
+            when 'TL'
+              @leading = nums[0].to_f if nums.length == 1
+
+            when 'Td', 'TD'
               if nums.length >= 2 && in_text
                 tx, ty = nums[0].to_f, nums[1].to_f
+                @leading = -ty if op == 'TD'
                 # PDF text translation is pre-multiplied: Tlm = T(tx,ty) * Tlm
                 tlm = multiply_matrix([1, 0, 0, 1, tx, ty], tlm)
                 tm = tlm.dup
               end
 
-            when 'TD'
-              # Move text position and set leading
-              if nums.length >= 2 && in_text
-                tx, ty = nums[0].to_f, nums[1].to_f
-                # PDF text translation is pre-multiplied: Tlm = T(tx,ty) * Tlm
-                tlm = multiply_matrix([1, 0, 0, 1, tx, ty], tlm)
-                tm = tlm.dup
-              end
-
-            when 'T*'
-              # Move to start of next line (uses leading)
+            when 'T*', "'", '"', 'Tj'
               if in_text
-                # Same pre-multiply rule as Td/TD
-                tlm = multiply_matrix([1, 0, 0, 1, 0, -font_size * 1.2], tlm)
-                tm = tlm.dup
-              end
-
-            when 'Tj'
-              # Show text string
-              if in_text
-                begin_show_operation
+                # The quote operators perform T* followed by Tj. Both accept
+                # literal and hex strings and retain their original operator.
+                if op == '"' && nums.length >= 2
+                  @source_text_state[:word_spacing] = nums[0].to_f
+                  @source_text_state[:char_spacing] = nums[1].to_f
+                end
+                unless op == 'Tj'
+                  tlm = multiply_matrix([1, 0, 0, 1, 0, -@leading], tlm)
+                  tm = tlm.dup
+                end
                 raw = strs.last || hexs.last
-                @source_show_operand = raw; @source_show_operator = op
-                text = decode_text_operand(raw, font_name)
-                emit_text(
-                  text, tm, font_size, font_name, @last_decode_complete
-                ) if readable_text?(text)
+                if op != 'T*' && raw
+                  begin_show_operation
+                  @source_show_operand = raw
+                  @source_show_operator = op
+                  text = decode_text_operand(raw, font_name)
+                  emit_text(
+                    text, tm, font_size, font_name, @last_decode_complete
+                  ) if readable_text?(text)
+                end
               end
 
             when 'TJ'
@@ -328,40 +329,6 @@ module BlueCollarSystems
                 if arr_token
                   @source_show_operand = arr_token[:value]; @source_show_operator = op
                   text = extract_tj_text(arr_token[:value], font_name)
-                  emit_text(
-                    text, tm, font_size, font_name, @last_decode_complete
-                  ) if readable_text?(text)
-                end
-              end
-
-            when "'"
-              # Move to next line and show text
-              if in_text
-                tlm = multiply_matrix([1, 0, 0, 1, 0, -font_size * 1.2], tlm)
-                tm = tlm.dup
-                if !strs.empty?
-                  begin_show_operation
-                  @source_show_operand = strs.first; @source_show_operator = op
-                  text = decode_text_operand(strs.first, font_name)
-                  emit_text(
-                    text, tm, font_size, font_name, @last_decode_complete
-                  ) if readable_text?(text)
-                end
-              end
-
-            when '"'
-              # Set word/char spacing, move to next line, show text
-              if in_text
-                if nums.length >= 2
-                  @source_text_state[:word_spacing] = nums[0].to_f
-                  @source_text_state[:char_spacing] = nums[1].to_f
-                end
-                tlm = multiply_matrix([1, 0, 0, 1, 0, -font_size * 1.2], tlm)
-                tm = tlm.dup
-                if !strs.empty?
-                  begin_show_operation
-                  @source_show_operand = strs.first; @source_show_operator = op
-                  text = decode_text_operand(strs.first, font_name)
                   emit_text(
                     text, tm, font_size, font_name, @last_decode_complete
                   ) if readable_text?(text)
@@ -1146,6 +1113,7 @@ module BlueCollarSystems
           :ctm => @ctm.dup,
           :font_name => font_name,
           :font_size => font_size,
+          :leading => @leading,
           :source_text_state => @source_text_state.dup
         }
       end
@@ -1157,6 +1125,7 @@ module BlueCollarSystems
           @ctm = saved[:ctm] if saved[:ctm]
           @font_name = saved[:font_name] if saved[:font_name]
           @font_size = saved[:font_size] if saved[:font_size]
+          @leading = saved[:leading]
           @source_text_state = saved[:source_text_state].dup if saved[:source_text_state]
           saved
         else
