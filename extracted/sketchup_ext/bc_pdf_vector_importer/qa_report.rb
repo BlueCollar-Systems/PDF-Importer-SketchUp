@@ -3147,7 +3147,7 @@ module BlueCollarSystems
           end
           parts << "Retained #{blank_spans.length} blank source text span#{blank_spans.length == 1 ? '' : 's'} (#{characters} space characters) without creating pictures"
         end
-        parts << "in #{format('%.1f', elapsed_s)}s" if elapsed_s > 0
+        parts << "Import took #{format('%.1f', elapsed_s)}s" if elapsed_s > 0
         fill_failures = Array(extra['fill_delivery_failures'])
         unless fill_failures.empty?
           count = fill_failures.length
@@ -3212,7 +3212,13 @@ module BlueCollarSystems
         end
 
         quality = diagnostics['quality_level'].to_s
-        parts << "Content review: #{quality}" unless quality.empty?
+        if quality == 'image_only' && page_images > 0
+          parts << 'Items within a full-page image cannot be edited separately'
+        elsif quality == 'low' && primitives > 0
+          parts << 'The drawing contains few vector paths. Compare it with the original PDF'
+        elsif !quality.empty?
+          parts << "Content review: #{quality}"
+        end
         lineweights=extra['lineweight_approximations'] || {}
         if lineweights['unresolved_path_count'].to_i > 0
           count=lineweights['unresolved_path_count'].to_i

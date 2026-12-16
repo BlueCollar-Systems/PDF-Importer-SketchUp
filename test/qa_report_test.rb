@@ -325,6 +325,7 @@ class QAReportTest < Minitest::Test
     assert_includes report[:extra][:diagnostics][:signals], 'text_mode_geometry'
     assert report[:extra][:human_summary].to_s.include?('Imported')
     assert report[:extra][:human_summary].to_s.include?('sample.pdf')
+    refute_match(/\. in [0-9.]+s\./, report[:extra][:human_summary])
   end
 
   # PH1-SU-2 (P1-3 fleet parity): the report must be attributable evidence.
@@ -1094,6 +1095,8 @@ class QAReportTest < Minitest::Test
     assert_includes diagnostics[:signals], 'page_raster_content_created'
     refute_includes diagnostics[:signals], 'no_vector_geometry_created'
     assert_includes report[:extra][:human_summary], '1 full-page image'
+    assert_includes report[:extra][:human_summary], 'cannot be edited separately'
+    refute_includes report[:extra][:human_summary], 'image_only'
     refute_includes report[:extra][:human_summary], 'Content review: empty'
     assert_equal 0, report[:result][:text_entities]
 
