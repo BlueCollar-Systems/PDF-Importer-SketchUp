@@ -43,6 +43,25 @@ class InternalRasterTextBoundsTest < Minitest::Test
       rotation, opts, doc)
   end
 
+  def test_cutlist_rows_follow_pdf_leading_and_retain_hex_quote_operands
+    stream = %q{18 TL 1 0 0 1 30 85 Tm (AB) Tj T* (BA) Tj <4141> ' 1 0.5 <4242> "}
+    with_page(stream, '/Encoding /WinAnsiEncoding') do |pdf, items, opts|
+      # Independent Helvetica pen positions in the displayed MediaBox.
+      doc = document([[20,15],[26.67,15], [20,33],[26.67,33],
+                      [20,51],[26.67,51], [20,69],[27.17,69]])
+      assert_equal %w[AB BA AA BB], items.map(&:text)
+      assert_equal [85, 67, 49, 31], items.map(&:y)
+      assert_equal ['Tj', 'Tj', "'", '"'], items.map(&:source_show_operator)
+      assert_equal ['<4141>', '<4242>'], items.last(2).map(&:source_show_operand)
+      assert_equal 1.0, items.last.source_text_state[:word_spacing]
+      items.each_with_index do |item, i|
+        row = bounds(pdf, item, items, opts, doc)
+        assert_equal [2*i, 2*i+1], row[:source_placements].map { |p| p[:placement_index] }
+        assert_equal 85 - 18*i, Bounds.validate!(row)[1]
+      end
+    end
+  end
+
   def test_tj_adjustment_and_overhang_use_observations_not_a_nominal_word_box
     with_page('1 0 0 1 30 40 Tm [(A) 100 (B)] TJ') do |pdf, items, opts|
       item = items.fetch(0)
@@ -77,6 +96,39 @@ class InternalRasterTextBoundsTest < Minitest::Test
       assert_nil first.bbox_x0
       assert_nil second.bbox_x0
       assert_equal [89,40,93,44], Bounds.validate!(bounds(pdf, good, items, opts, doc))
+    end
+  end
+
+  def test_adjacent_identical_shows_keep_both_crops_when_only_padding_would_hit_a_peer
+    with_page('1 0 0 1 30 40 Tm (A) Tj (A) Tj', '/FirstChar 65 /Widths [470]') do |pdf, items, opts|
+      assert_equal 2, items.size
+      doc = document([[20,60], [24.7,60]])
+      crops = items.map do |item|
+        row = bounds(pdf, item, items, opts, doc)
+        crop = Importer.item_raster_crop_geometry(item, Media, 0, 150, 1.5, nil, row)
+        assert_raises(Importer::RepresentationFidelity::ContractError) do
+          Bounds.requested_box!(row, Media, 0, 1.5)
+        end
+        assert_equal row[:source_ink_box], Bounds.validate!(row)
+        assert_equal crop[:requested_source_box],
+          Bounds.requested_box!(row, Media, 0, crop[:source_crop_padding_points])
+        crop[:source_box]
+      end
+      # First ink ends at 33, second ink begins at 33.7. Include all of
+      # each glyph, but no neighbour ink, even after outward pixel rounding.
+      assert_operator crops[0][2], :>=, 33
+      assert_operator crops[0][2], :<, 33.7
+      assert_operator crops[1][0], :<=, 33.7
+      assert_operator crops[1][0], :>, 33
+    end
+  end
+
+  def test_exact_fake_bold_repaint_has_one_item_and_one_physical_glyph
+    with_page('30 40 Td (A) Tj 0 0 Td <41> Tj') do |pdf, items, opts|
+      assert_equal ['A'], items.map(&:text)
+      row = bounds(pdf, items.first, items, opts, document([[20,60], [20,60]]))
+      assert_equal [29, 40, 33, 44], Bounds.validate!(row)
+      assert_equal 1, row[:source_placements].size
     end
   end
 

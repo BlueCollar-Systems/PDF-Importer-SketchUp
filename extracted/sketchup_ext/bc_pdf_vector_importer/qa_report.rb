@@ -1108,6 +1108,29 @@ module BlueCollarSystems
         hints
       end
 
+      # A full-page image has no path primitives or text items. Only count
+      # retained page images after the terminal delivery checks pass.
+      def record_verified_page_images!(extra)
+        fidelity = extra[:representation_fidelity]
+        return unless telemetry_value(fidelity, :ready) == true
+        pages = []
+        Array(extra[:terminal_text_delivery_records]).each do |entry|
+          next unless telemetry_value(entry, :delivery_scope).to_s == 'page_raster'
+          next unless telemetry_value(entry, :real_raster_verified) == true &&
+                      telemetry_value(entry, :visual_fidelity_verified) == true
+          page = telemetry_value(entry, :page).to_i
+          pages << page if page > 0
+        end
+        diagnostics = extra[:diagnostics]
+        return if pages.empty? || !diagnostics
+        diagnostics[:page_image_count] = pages.uniq.length
+        diagnostics[:signals] << 'page_raster_content_created'
+        if diagnostics[:quality_level] == 'empty'
+          diagnostics[:signals].delete('no_vector_geometry_created')
+          diagnostics[:quality_level] = 'image_only'
+        end
+      end
+
       def enrich_report_extras!(report)
         crosscheck = build_scale_crosscheck(report[:extra] || {})
         report[:extra][:scale_crosscheck] = normalize_json(crosscheck) if crosscheck
@@ -1115,6 +1138,7 @@ module BlueCollarSystems
         report[:extra][:performance_hint] = hint if hint
         entity_info = build_actual_text_entity_types(report)
         report[:extra][:actual_text_entity_types] = normalize_json(entity_info) if entity_info
+        record_verified_page_images!(report[:extra])
         report[:extra][:human_summary] = build_human_summary(report)
         contract = build_import_contract_ready(report)
         report[:extra][:import_contract_ready] = contract if contract
@@ -3081,6 +3105,8 @@ module BlueCollarSystems
         outcome << "#{primitives} vector primitive#{'s' if primitives != 1}" if primitives > 0
         outcome << "#{text_count} text item#{'s' if text_count != 1}" if text_count > 0
         outcome << "#{layers} PDF layer#{'s' if layers != 1}" if layers > 0
+        page_images = diagnostics['page_image_count'].to_i
+        outcome << "#{page_images} full-page image#{'s' if page_images != 1}" if page_images > 0
         parts << if outcome.empty?
                    'No editable geometry was created'
                  else
@@ -3121,7 +3147,7 @@ module BlueCollarSystems
           end
           parts << "Retained #{blank_spans.length} blank source text span#{blank_spans.length == 1 ? '' : 's'} (#{characters} space characters) without creating pictures"
         end
-        parts << "in #{format('%.1f', elapsed_s)}s" if elapsed_s > 0
+        parts << "Import took #{format('%.1f', elapsed_s)}s" if elapsed_s > 0
         fill_failures = Array(extra['fill_delivery_failures'])
         unless fill_failures.empty?
           count = fill_failures.length
@@ -3186,7 +3212,13 @@ module BlueCollarSystems
         end
 
         quality = diagnostics['quality_level'].to_s
-        parts << "Content review: #{quality}" unless quality.empty?
+        if quality == 'image_only' && page_images > 0
+          parts << 'Items within a full-page image cannot be edited separately'
+        elsif quality == 'low' && primitives > 0
+          parts << 'The drawing contains few vector paths. Compare it with the original PDF'
+        elsif !quality.empty?
+          parts << "Content review: #{quality}"
+        end
         lineweights=extra['lineweight_approximations'] || {}
         if lineweights['unresolved_path_count'].to_i > 0
           count=lineweights['unresolved_path_count'].to_i

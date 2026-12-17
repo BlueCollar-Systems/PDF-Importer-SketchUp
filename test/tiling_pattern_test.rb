@@ -32,6 +32,83 @@ class TilingPatternTest < Minitest::Test
     output
   end
 
+  def test_cell_clip_repeats_without_clipping_later_paint_after_restore
+    cell = 'q 1 0 1 4 re W n 0 g 0 0 4 4 re f Q 1 0 0 rg 3 1 0.5 2 re f'
+    with_pattern('/Pattern cs /Grid scn 0 0 8 4 re f', cell) do |paths|
+      boxes = marks(paths.first).map { |rgb, loop| [rgb, Importer::VisiblePaint.bounds(loop)] }
+      assert_equal [[[0,0,0], [1,0,2,4]], [[1,0,0], [3,1,3.5,3]],
+                    [[0,0,0], [5,0,6,4]], [[1,0,0], [7,1,7.5,3]]], boxes
+    end
+  end
+
+  def test_straight_dashes_leave_gaps_in_each_repeated_cell
+    cell = '[1 1] 0 d 1 w 0 2 m 4 2 l S'
+    with_pattern('/Pattern cs /Grid scn 0 0 12 12 re f', cell) do |paths|
+      boxes = marks(paths.first).map { |_, loop| Importer::VisiblePaint.bounds(loop) }
+      expected = [0,2,4,6,8,10].product([2,6,10]).map { |x,y| [x,y-0.5,x+1,y+0.5] }
+      assert_equal expected, boxes.sort
+    end
+  end
+
+  def test_dash_phase_precedes_cell_clip_and_width_survives_outside_centerline
+    # Double x only. The odd dash array repeats as [0.5 0.5] in source units.
+    # The cell clip admits only the bottom quarter of each one-unit stroke.
+    cell = '0.25 1.5 3.5 0.25 re W n 2 0 0 1 0 0 cm [0.5] 0.25 d 1 w -1 2 m 3 2 l S'
+    with_pattern('/Pattern cs /Grid scn 0 0 8 4 re f', cell) do |paths|
+      boxes = marks(paths.first).map { |_, loop| Importer::VisiblePaint.bounds(loop) }
+      expected = [[0.25,0.5],[1.5,2.5],[3.5,3.75]]
+      assert_equal [0,4].flat_map { |dx|
+        expected.map { |l,r| [l+dx,1.5,r+dx,1.75] }
+      }, boxes.sort
+    end
+  end
+
+  def test_dash_square_cap_is_clipped_after_expansion
+    cell = '1.25 0 2 4 re W n [1 3] 0 d 2 J 1 w 0 2 m 4 2 l S'
+    with_pattern('/Pattern cs /Grid scn 0 0 4 4 re f', cell) do |paths|
+      boxes = marks(paths.first).map { |_, loop| Importer::VisiblePaint.bounds(loop) }
+      assert_equal [[1.25,1.5,1.5,2.5]], boxes
+    end
+  end
+
+  def test_dash_phase_restarts_at_each_subpath_in_its_own_direction
+    cell = '[1 1] 0.25 d 0.5 w 4 1 m 0 1 l 0 3 m 4 3 l S'
+    with_pattern('/Pattern cs /Grid scn 0 0 4 4 re f', cell) do |paths|
+      boxes = marks(paths.first).map { |_, loop| Importer::VisiblePaint.bounds(loop) }
+      assert_equal [[3.25,4],[1.25,2.25],[0,0.25],
+                    [0,0.75],[1.75,2.75],[3.75,4]], boxes.map { |l,_,r,_| [l,r] }
+    end
+  end
+
+  def test_round_caps_keep_separate_dash_faces_and_open_gaps
+    cell = '1 J 0.5 w [1 1] 0.5 d 0 2 m 4 2 l S'
+    with_pattern('/Pattern cs /Grid scn 0 0 4 4 re f', cell) do |paths|
+      loops = marks(paths.first).map(&:last)
+      assert_equal [[0,0.75],[1.25,2.75],[3.25,4]],
+                   loops.map { |loop| loop.map(&:first).minmax }
+      # Two units of stroke and four polygonal semicircles of radius 0.25.
+      n = Pattern::Paint::ROUND_SEGMENTS
+      area = loops.inject(0) { |sum, loop| sum + Pattern::Paint.area2(loop).abs / 2 }
+      assert_in_delta 1 + n * Math.sin(Math::PI / n) / 8, area, 1.0e-10
+    end
+  end
+
+  def test_bad_gap_and_excessive_round_dash_expansion_are_rejected
+    ['[1 /bad] 0 d', '1 J [0.001 0.001] 0 d'].each do |style|
+      with_pattern('/Pattern cs /Grid scn 0 0 4 4 re f', style + ' 0 1 m 4 1 l S') do |paths|
+        assert_raises(Pattern::Unsupported) { marks(paths.first) }
+      end
+    end
+  end
+
+  def test_unsupported_dash_geometry_never_turns_into_solid_ink
+    ['0 1 m 2 1 l 2 3 l S', '0 1 m 1 1 2 1 3 1 c S', '0 0 3 3 re S'].each do |paint|
+      with_pattern('/Pattern cs /Grid scn 0 0 4 4 re f', '[1 1] 0 d ' + paint) do |paths|
+        assert_raises(Pattern::Unsupported) { marks(paths.first) }
+      end
+    end
+  end
+
   def test_scoped_resource_affine_phase_spacing_and_clipped_stroke
     # A one-unit band across each cell becomes a vertical band after rotation.
     # The active clip crosses two complete bands and cuts a third band in half.

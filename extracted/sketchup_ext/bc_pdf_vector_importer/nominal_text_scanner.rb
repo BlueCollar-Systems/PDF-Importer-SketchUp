@@ -21,14 +21,15 @@ module BlueCollarSystems
 
       # Tokenize a decoded content stream into numbers/operators/strings,
       # tracking only what text sizing needs: q/Q, cm, BT/ET, Tf, Tm,
-      # Td/TD/T* (origin moves), Tj/TJ/quote ops (anchors emitted).
+      # TL/Td/TD/T* (line spacing and origin), Tj/TJ/quote ops (anchors emitted).
       def self.scan(streams)
         anchors = []
+        state = {}
         streams = [streams] unless streams.is_a?(Array)
         streams.each do |raw|
           next unless raw
           begin
-            scan_stream(raw.to_s, anchors)
+            scan_stream(raw.to_s, anchors, state)
           rescue StandardError
             next # a malformed stream never breaks import
           end
@@ -36,15 +37,15 @@ module BlueCollarSystems
         anchors
       end
 
-      def self.scan_stream(src, anchors)
-        # CTM stack (graphics state), text state
-        ctm = [1.0, 0.0, 0.0, 1.0]
-        stack = []
-        tm = nil     # text matrix (a,b,c,d) — nil outside BT/ET
-        tlm = nil
-        tf = 1.0
-        tx = 0.0
-        ty = 0.0
+      def self.scan_stream(src, anchors, state = {})
+        # One text object or saved graphics state can span page streams.
+        ctm = state[:ctm] || [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        stack = state[:stack] || []
+        tm = state[:tm]  # linear part shared by the text and line matrices
+        tf = state[:tf] || 1.0
+        leading = state[:leading] || 0.0
+        tx = state[:tx] || 0.0
+        ty = state[:ty] || 0.0
         operands = []
 
         tokens = src.scan(%r{
@@ -65,20 +66,21 @@ module BlueCollarSystems
           when %r{\A/}
             operands << tok
           when 'q'
-            stack.push(ctm.dup)
+            stack.push([ctm, tf, leading])
             operands = []
           when 'Q'
-            ctm = stack.pop || [1.0, 0.0, 0.0, 1.0]
+            ctm, tf, leading = stack.pop unless stack.empty?
             operands = []
           when 'cm'
             if operands.length >= 6
               n = operands[-6, 6]
-              ctm = mat_mul([n[0], n[1], n[2], n[3]], ctm)
+              ctm = mat_mul(n, ctm) + [
+                n[4] * ctm[0] + n[5] * ctm[2] + ctm[4],
+                n[4] * ctm[1] + n[5] * ctm[3] + ctm[5]]
             end
             operands = []
           when 'BT'
             tm = [1.0, 0.0, 0.0, 1.0]
-            tlm = tm.dup
             tx = 0.0
             ty = 0.0
             operands = []
@@ -88,11 +90,13 @@ module BlueCollarSystems
           when 'Tf'
             tf = operands[-1].is_a?(Float) ? operands[-1] : tf
             operands = []
+          when 'TL'
+            leading = operands.last if operands.last.is_a?(Float)
+            operands = []
           when 'Tm'
             if operands.length >= 6
               n = operands[-6, 6]
               tm = [n[0], n[1], n[2], n[3]]
-              tlm = tm.dup
               tx = n[4].to_f
               ty = n[5].to_f
             end
@@ -101,14 +105,17 @@ module BlueCollarSystems
             if tm && operands.length >= 2
               dx = operands[-2].to_f
               dy = operands[-1].to_f
-              tx += tlm[0] * dx + tlm[2] * dy
-              ty += tlm[1] * dx + tlm[3] * dy
+              leading = -dy if tok == 'TD'
+              tx += tm[0] * dx + tm[2] * dy
+              ty += tm[1] * dx + tm[3] * dy
             end
             operands = []
-          when 'T*'
-            operands = []
-          when 'Tj', 'TJ', "'", '"'
-            if tm
+          when 'T*', 'Tj', 'TJ', "'", '"'
+            if tm && (tok == 'T*' || tok == "'" || tok == '"')
+              tx -= tm[2] * leading
+              ty -= tm[3] * leading
+            end
+            if tm && tok != 'T*'
               m = mat_mul(tm, ctm)
               hx = m[0]
               hy = m[1]                              # image of (1,0) -> angle
@@ -120,8 +127,8 @@ module BlueCollarSystems
               vs = hlen > 1e-9 ? det / hlen : Math.hypot(m[2], m[3])
               ang = -Math.atan2(hy, hx) * 180.0 / Math::PI
               # device position of text origin
-              dx = tx * ctm[0] + ty * ctm[2]
-              dy = tx * ctm[1] + ty * ctm[3]
+              dx = tx * ctm[0] + ty * ctm[2] + ctm[4]
+              dy = tx * ctm[1] + ty * ctm[3] + ctm[5]
               anchors << Anchor.new(dx, dy, tf * vs, ang)
             end
             operands = []
@@ -129,6 +136,8 @@ module BlueCollarSystems
             operands = []
           end
         end
+        state.update(:ctm => ctm, :stack => stack, :tm => tm, :tf => tf,
+                     :leading => leading, :tx => tx, :ty => ty)
       end
 
       # PDF row-vector convention: [a b c d] applied as row * M.

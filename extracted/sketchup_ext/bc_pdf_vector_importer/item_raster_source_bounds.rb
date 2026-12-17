@@ -1,3 +1,4 @@
+require_relative 'pdf_text_metrics'
 require 'digest'
 require_relative 'page_transform'
 require_relative 'representation_fidelity'
@@ -189,42 +190,12 @@ module BlueCollarSystems
         result
       end
 
-      # Adobe Helvetica AFM 002.000, StandardEncoding codes 32 through 126.
-      # These are advances in thousandths of an em, never crop dimensions.
-      HELVETICA_ASCII_WIDTHS = [
-        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278,
-        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
-        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
-        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
-        222, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
-        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
-      ].freeze
-
-      # Only these simple fonts give one original character code per byte.
-      # Use declared advances, never the parser's half-em run-width estimate.
       def self.page_font_metrics(parser, page)
         objects = PdfColorSpace::Objects.new(parser)
         metrics = {}
         (parser.page_font_resource_dict(page) || {}).each do |name, ref|
-          font = objects.dict(ref)
-          next unless font && %w[/Type1 /TrueType /Type3].include?(font['/Subtype'])
-          if font['/Subtype'] == '/Type3'
-            matrix = Array(objects.array(font['/FontMatrix'])).map { |n| objects.number(n) }
-            next unless matrix == [0.001, 0, 0, 0.001, 0, 0]
-          end
-          first = objects.number(font['/FirstChar'])
-          widths = Array(objects.array(font['/Widths'])).map { |n| objects.number(n) }
-          standard = font['/Subtype'] == '/Type1' && font['/BaseFont'] == '/Helvetica' &&
-            !font.key?('/Widths') && !font.key?('/FontDescriptor') &&
-            [nil, '/StandardEncoding', '/WinAnsiEncoding'].include?(font['/Encoding'])
-          if standard
-            first, widths = 32, HELVETICA_ASCII_WIDTHS
-            if font['/Encoding'] == '/WinAnsiEncoding'
-              widths = widths.dup
-              widths[39 - first], widths[96 - first] = 191, 333 # quotesingle, grave
-            end
-          end
-          metrics[name.to_s.sub(%r{^/}, '')] = [first, widths]
+          simple = PdfTextMetrics.simple_widths(objects, objects.dict(ref))
+          metrics[name.to_s.sub(%r{^/}, '')] = simple if simple
         end
         metrics
       end
@@ -316,19 +287,26 @@ module BlueCollarSystems
           run.delete(:blank)
           next if run.empty? || run.include?(nil)
           box = union(run.map { |r| r[:ink] })
-          # The item crop pads by 1.5 pt, then rounds outward by less than
-          # one device pixel (at most 0.48 pt at the minimum 150 DPI).
+          # Reserve 0.5 pt for outward pixel rounding (one pixel is at
+          # most 0.48 pt at 150 DPI). Tighten only the optional padding
+          # when adjacent shows are closer than the usual 1.5 pt margin.
           crop = [box[0]-2, box[1]-2, box[2]+2, box[3]+2]
           neighbors = CairoGlyphSource.span_spatial_candidate_rows(index, item.x, item.y, crop)
           owned = {}
           run.each { |r| owned[r[:index]] = true }
-          if neighbors.any? { |r|
-               ink = r[:ink]
-               !pens[r[:index]][:empty_outline] && !owned[r[:index]] && ink[2] > crop[0] &&
-                 ink[3] > crop[1] && ink[0] < crop[2] && ink[1] < crop[3] }
+          clearance = 2.0
+          neighbors.each do |r|
+            next if owned[r[:index]] || pens[r[:index]][:empty_outline]
+            ink = r[:ink]
+            gap = [ink[0] - box[2], box[0] - ink[2],
+                   ink[1] - box[3], box[1] - ink[3]].max
+            clearance = [clearance, gap].min
+          end
+          if clearance < 0.5
             result[sid][:reason] = 'internal_glyph_crop_overlaps_peer'
             next
           end
+          result[sid][:max_crop_padding_points] = clearance - 0.5
           runs[sid] = owned.keys
         end
         runs.delete_if { |_sid, indices| indices.any? { |i| claims[i] != 1 } }
@@ -488,7 +466,9 @@ module BlueCollarSystems
       def self.requested_box!(evidence, media, rotation, padding)
         raw = validate!(evidence, :media_box => media,
           :page_rotation => PageTransform.normalize_rotation(rotation))
-        unless padding.is_a?(Numeric) && padding.to_f.finite? && padding >= 0
+        limit = value(evidence, :max_crop_padding_points)
+        unless padding.is_a?(Numeric) && padding.to_f.finite? && padding >= 0 &&
+            (limit.nil? || (limit.is_a?(Numeric) && limit.finite? && padding <= limit))
           fail_contract('source crop padding is invalid')
         end
         [[raw[0] - padding, media[0]].max, [raw[1] - padding, media[1]].max,

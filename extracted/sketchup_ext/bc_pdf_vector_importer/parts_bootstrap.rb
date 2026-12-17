@@ -21,6 +21,7 @@
 
 require 'time'
 require 'json'
+require_relative 'length_reader'
 
 module BlueCollarSystems
   module PDFVectorImporter
@@ -35,8 +36,6 @@ module BlueCollarSystems
                    \b(PIPE)\s?(\d{1,2})\s?(STD|XS|XXS)\b/xi
       PLATE_RE  = /\bPL\s*[\d\/\s]+"?\s*[xX]/i
       MARK_RE   = /\b([a-zA-Z]{0,2}\d{3,5}(?:[A-Z]{1,3}\d{0,3})?)\b/
-      FEET_INCH = /(\d+)'\s*-?\s*(\d+(?:\s+\d+\/\d+|\/\d+)?(?:\.\d+)?)?\s*"?/
-      FRACTION  = /(?:\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)/
 
       module_function
 
@@ -174,28 +173,12 @@ module BlueCollarSystems
       end
 
       def extract_length(text)
-        m = FEET_INCH.match(text.to_s)
-        return nil unless m
-        feet   = m[1].to_i
-        frac   = m[2].to_s
-        inches = parse_fraction(frac) || 0.0
-        (feet * 12.0 + inches).round(4)
+        inches = LengthReader.find_feet_inches(text)
+        inches ? inches.round(4) : nil
       end
 
       def parse_fraction(s)
-        s = s.to_s.strip.gsub('"', '')
-        return nil if s.empty?
-        if s =~ /\A(\d+)\s+(\d+)\/(\d+)\z/
-          d = Regexp.last_match(3).to_i
-          return nil if d == 0
-          return Regexp.last_match(1).to_i + Regexp.last_match(2).to_f / d
-        end
-        if s =~ /\A(\d+)\/(\d+)\z/
-          d = Regexp.last_match(2).to_i
-          return nil if d == 0
-          return Regexp.last_match(1).to_f / d
-        end
-        s.to_f if s =~ /\A\d+(?:\.\d+)?\z/
+        LengthReader.read_bare(s.to_s.delete('"')).inches
       end
 
       def item_id(item)

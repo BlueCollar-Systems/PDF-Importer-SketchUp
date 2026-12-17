@@ -3,6 +3,7 @@
 #
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
+require_relative 'length_reader'
 require_relative 'unit_parser'
 
 module BlueCollarSystems
@@ -36,7 +37,7 @@ module BlueCollarSystems
       TYPED_LABEL = /\A(?:SCALE|SCL\.?|SC\.?)(?=\s|[:=]|\z)\s*[:=]?\s*/i.freeze
       # paper = real
       TYPED_EQUATION = /\A([^=]+?)\s*=\s*([^=]+)\z/.freeze
-      # Inches: 3, 1/4, 1-1/2 or 1 1/2, with an optional inch mark (group 4).
+      # Inches: 3, 1/4, 1-1/2 or 1 1/2, with an optional inch mark.
       TYPED_INCHES = /\A(?:(\d+)\s*[- ]\s*)?(\d+(?:\.\d+)?|\.\d+)(?:\s*\/\s*(\d+(?:\.\d+)?))?\s*("|\u2033|in\.?|inch(?:es)?)?\z/i.freeze
 
       module_function
@@ -54,7 +55,7 @@ module BlueCollarSystems
         return nil unless text.valid_encoding? && text.encoding.ascii_compatible?
         return nil unless text.ascii_only? || text.encoding == Encoding::UTF_8
         return nil if text =~ /[\x00-\x08\x0a-\x1f\x7f]/
-        typed = text.to_s.strip.sub(TYPED_LABEL, '')
+        typed = LengthReader.plain_marks(text).sub(TYPED_LABEL, '')
         return nil if typed.empty?
         return positive_factor(typed.to_f) if typed =~ TYPED_NUMBER
         return nil if typed.count(':') > 1 || typed.count('=') > 1
@@ -96,7 +97,7 @@ module BlueCollarSystems
           return nil unless paper > 0.0
           return positive_factor(real_text.to_f / paper)
         end
-        paper = typed_inches(paper_text, false)
+        paper = typed_inches(paper_text)
         return nil unless paper && paper > 0.0
         real = typed_real_inches(real_text)
         return nil unless real
@@ -107,28 +108,18 @@ module BlueCollarSystems
       # Explicit dimensions use the strict standalone parser, including its
       # zero-denominator/unknown-unit checks, independently of model units.
       def typed_real_inches(text)
-        token = text.to_s.strip.tr("\u2032\u2033", "'\"")
-        token = token.sub(/\b(in|ft)\.\z/i, '\\1')
+        token = text.to_s.strip
         value = UnitParser.parse_inches(token)
         return nil if value.nil?
         token =~ TYPED_NUMBER ? value * 12.0 : value
       end
 
-      # Inches from 3, 1/4", 1-1/2" or 6 in; nil when the text is not that
-      # shape. With mark_required, a bare number is not read as inches.
-      def typed_inches(text, mark_required)
-        m = text.to_s.strip.match(TYPED_INCHES)
-        return nil unless m
-        return nil if mark_required && m[4].nil?
-        whole, number, denominator = m[1], m[2], m[3]
-        return nil if whole && denominator.nil?
-        value = number.to_f
-        if denominator
-          return nil unless denominator.to_f > 0.0
-          value /= denominator.to_f
-        end
-        value += whole.to_f if whole
-        value
+      # Inches from 3, 1/4", 1-1/2" or 6 in; nil when the text is not that shape
+      # or could mean two sizes (11/2).
+      def typed_inches(text)
+        token = LengthReader.plain_marks(text).sub(/''\z/, '"')
+        return nil unless token =~ TYPED_INCHES
+        LengthReader.read_bare(token.sub(/\s*(?:"|in\.?|inch(?:es)?)\z/i, '')).inches
       end
 
       def positive_factor(value)
@@ -150,7 +141,7 @@ module BlueCollarSystems
           raw = (txt.text || '').strip
           next if raw.empty?
 
-          scale_text = without_non_scale_context(raw)
+          scale_text = without_non_scale_context(LengthReader.plain_marks(raw))
           next if scale_text.empty?
 
           normalized = scale_text.upcase
@@ -246,7 +237,7 @@ module BlueCollarSystems
           return nil
         end
 
-        paper_in = typed_inches(paper_tok, false) ||
+        paper_in = typed_inches(paper_tok) ||
                    DimensionParser.parse_length_token(paper_tok)
         real_in = parse_feet_inches_token(real_tok) ||
                   DimensionParser.parse_length_token(real_tok)
@@ -269,18 +260,11 @@ module BlueCollarSystems
       def parse_feet_inches_token(token)
         return nil unless token
 
-        s = token.strip.upcase.gsub(/["']\z/, '')
-        m = s.match(
-          /\A(\d+(?:\.\d+)?)\s*(?:'|\u2032|FT|FEET)?\s*[-\u2013]?\s*(\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|\u2033|IN|INCH|INCHES)?\s*\z/
-        )
-        return nil unless m
-
-        feet = m[1].to_f
-        inches = m[2] ? m[2].to_f : 0.0
-        if m[3] && m[4] && m[4].to_f != 0
-          inches += m[3].to_f / m[4].to_f
-        end
-        feet * 12.0 + inches
+        # A real side with no mark is feet (1"=10).
+        whole = LengthReader.read_length(token)
+        return whole.inches if whole.ok?
+        feet = LengthReader.read_bare(token)
+        feet.ok? ? feet.inches * 12.0 : nil
       end
 
     end

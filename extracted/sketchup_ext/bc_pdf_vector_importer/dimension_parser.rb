@@ -5,6 +5,8 @@
 #
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
+require_relative 'length_reader'
+
 module BlueCollarSystems
   module PDFVectorImporter
     module DimensionParser
@@ -56,7 +58,18 @@ module BlueCollarSystems
           end
         end
 
-        # 4. Feet-inches: 1'-4", 5' 6 1/2"
+        # 4. The whole text is one length: 1'-4", 10ft-6in, 3,200 mm
+        whole = LengthReader.read_length(s, false)
+        if whole.ok?
+          # 4-13/16 is four holes, but 4-13/16" is one length
+          result.quantity = nil
+          result.kind = :linear
+          result.value, result.units = metric_value(s, whole.inches) || [whole.inches, :in]
+          result.confidence = 0.95
+          return result
+        end
+
+        # A length with a foot mark inside a note
         fi = parse_feet_inches(s)
         if fi
           result.kind = :linear
@@ -67,7 +80,7 @@ module BlueCollarSystems
         end
 
         # 5. Imperial fraction/decimal with inch mark
-        imp = parse_imperial(s)
+        imp = parse_imperial(s, result.quantity)
         if imp
           result.kind = :linear
           result.value = imp
@@ -115,10 +128,7 @@ module BlueCollarSystems
 
       # ── Normalization ────────────────────────────────────────────
       def self.normalize(text)
-        s = text.dup
-        s.gsub!(/[\u2018\u2019\u201C\u201D]/, "'")  # smart quotes
-        s.gsub!(/\u2013|\u2014/, '-')                 # en/em dash
-        s.gsub!(/\u2044/, '/')                        # fraction slash
+        s = LengthReader.plain_marks(text)
         s.gsub!(/DIA\.?/i, 'DIA')
         s.gsub!(/\bHOLES?\b/i, 'HOLE')
         s.gsub!(/\bSLOTS?\b/i, 'SLOT')
@@ -167,40 +177,41 @@ module BlueCollarSystems
 
       # ── Feet-inches ──────────────────────────────────────────────
       def self.parse_feet_inches(s)
-        if s =~ /(\d+(?:\.\d+)?)\s*['']\s*[-–]?\s*(\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*[""]?\s*\z/
-          feet = $1.to_f
-          inches = $2 ? $2.to_f : 0.0
-          inches += $3.to_f / $4.to_f if $3 && $4 && $4.to_f != 0
-          return feet * 12.0 + inches
-        end
-        nil
+        LengthReader.find_feet_inches(s)
       end
 
       # ── Imperial fraction/decimal ────────────────────────────────
-      def self.parse_imperial(s)
-        # Mixed: 1 1/2", 3 3/4
-        if s =~ /(\d+)\s+(\d+)\s*\/\s*(\d+)\s*[""]?/
-          return $1.to_f + ($3.to_f != 0 ? $2.to_f / $3.to_f : 0.0)
-        end
-        # Pure fraction: 13/16, 15/16"
-        if s =~ /\A\s*(\d+)\s*\/\s*(\d+)\s*[""]?\s*\z/
-          return $1.to_f / $2.to_f
-        end
-        # Decimal with inch mark: 0.8125", 12.5"
-        if s =~ /(\d+(?:\.\d+)?)\s*[""]/ 
-          return $1.to_f
-        end
-        nil
+      def self.parse_imperial(s, quantity = nil)
+        # 10' - 18" was refused above. Its inches are not the length.
+        return nil if LengthReader.feet?(s)
+        # Fractions with no mark: 13/16, or 3 3/4 in a note
+        bare = LengthReader.read_bare(s)
+        # 4-13/16 can be four holes, and 6-01/4 was 6'-0 1/4"
+        return bare.inches if bare.ok? && s.include?('/') && !quantity
+        marked = LengthReader.find_inches(s)
+        return marked if marked
+        note = s.match(/(?<![0-9.,\/-])[0-9]+ [0-9]+ ?\/ ?[0-9]+(?![0-9.,\/]| ?(?:mm|cm|m)\b)/i)
+        note ? LengthReader.read_bare(note[0]).inches : nil
       end
 
       # ── Metric ───────────────────────────────────────────────────
       def self.parse_metric(s)
-        if s =~ /(\d+(?:\.\d+)?)\s*(MM|CM|M)\b/i
-          val = $1.to_f
-          unit = $2.upcase.to_sym
-          return { value: val, units: unit }
-        end
-        nil
+        inches = LengthReader.find_metric(s)
+        return nil unless inches
+        value, unit = metric_value(s, inches)
+        { value: value, units: unit }
+      end
+
+      # The length in the metric unit it was written in, or nil when it is not metric.
+      def self.metric_value(s, inches)
+        units = s.scan(/[0-9]\s*(mm|millimet|cm|centimet|met|m\b)/i).flatten.map { |u| u.downcase }
+        return nil if units.empty?
+        unit = if units.length > 1 || units[0].start_with?('mm', 'milli') then :MM
+               elsif units[0].start_with?('c') then :CM
+               else :M
+               end
+        per_inch = { :MM => 25.4, :CM => 2.54, :M => 0.0254 }[unit]
+        [(inches * per_inch).round(9), unit]
       end
 
       # ── Scale ────────────────────────────────────────────────────
@@ -217,21 +228,9 @@ module BlueCollarSystems
       # ── Generic length token → Float ─────────────────────────────
       def self.parse_length_token(s)
         return nil unless s
-        s = s.strip.gsub(/["']\z/, '')
-
-        # Mixed: 1 1/4
-        if s =~ /\A(\d+)\s+(\d+)\s*\/\s*(\d+)\z/
-          return $1.to_f + ($3.to_f != 0 ? $2.to_f / $3.to_f : 0.0)
-        end
-        # Fraction: 13/16
-        if s =~ /\A(\d+)\s*\/\s*(\d+)\z/
-          return $1.to_f / $2.to_f
-        end
-        # Decimal
-        if s =~ /\A(\d+(?:\.\d+)?)\z/
-          return $1.to_f
-        end
-        nil
+        whole = LengthReader.read_length(s, false)
+        return whole.inches if whole.ok?
+        LengthReader.read_bare(s.strip.gsub(/["']\z/, '')).inches
       end
 
     end
