@@ -103,7 +103,7 @@ module BlueCollarSystems
         (?:\s*-?\s*[0-9]+\/[0-9]+\s*#{FIND_INCH_MARK}(?!\s*=)|(?<=")[0-9]+\/[0-9]+(?![0-9\/]))?)?
       /xi
       # Not GRADE 50 IN ACCORDANCE, and not the list number of 4. "TYPICAL".
-      INCH_NOTE = "(?:(?<!\\.\\s)\"|''|(?!in\\s+[a-z])#{INCH_WORD}\\.?)".freeze
+      INCH_NOTE = "(?:(?<!\\.\\s)\"|''|(?!in\\s+(?!(?:x|lg|long|wide|deep|high|o\\.?c|typ|min|max)\\b)[a-z])#{INCH_WORD}\\.?)".freeze
       FIND_INCHES = /#{START}(?<![0-9]-)(?!\.(?<=[A-WYZa-wyz]\.))#{NUMBER}\s*#{INCH_NOTE}/i
       # 0'-3 916 was 3 9/16: the fraction lost its slash. 10'-6 132 could also be a weight.
       LOST_SLASH = /\A ([0-9]{1,2})(16|32|64)(?![0-9])/

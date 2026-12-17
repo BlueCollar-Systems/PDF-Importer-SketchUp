@@ -71,6 +71,10 @@ class LengthReaderTest < Minitest::Test
     end
   end
 
+  def test_in_before_a_size_word_is_an_inch_mark
+    ['6 in x 4 in', '6 IN LG', '6 IN O.C.'].each { |text| assert_in_delta 6.0, linear(text), 1e-9, text }
+  end
+
   def test_a_scale_that_could_mean_two_sizes_is_refused
     assert_nil IMPORTER::ResolvedScaleDetect.enlargement_from_text("11/2\"=1'-0\"")
     assert_nil IMPORTER::ResolvedScaleDetect.factor_from_arch_match("11/2\"=1'-0\"")
