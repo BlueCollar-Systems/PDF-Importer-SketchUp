@@ -100,9 +100,13 @@ module BlueCollarSystems
         #{START}(?:[0-9]+(?:\s+|-)[0-9]+\s*\/\s*[0-9]+|[0-9]+\s*\/\s*[0-9]+|[0-9]+(?:[.,][0-9]+)*|#{POINT})
         \s*(?:'(?!')|-?#{FEET_WORD}\.?)
         (?:(?:\s*[-,&]\s*|\s+and\s+|\s+y\s+|\s*)#{NUMBER}(?:\s*#{FIND_INCH_MARK})?
-        (?:\s*-?\s*[0-9]+\/[0-9]+\s*#{FIND_INCH_MARK}|(?<=")[0-9]+\/[0-9]+(?![0-9\/]))?)?
+        (?:\s*-?\s*[0-9]+\/[0-9]+\s*#{FIND_INCH_MARK}(?!\s*=)|(?<=")[0-9]+\/[0-9]+(?![0-9\/]))?)?
       /xi
-      FIND_INCHES = /#{START}(?<![0-9]-)(?!\.(?<=[A-WYZa-wyz]\.))#{NUMBER}\s*#{FIND_INCH_MARK}/i
+      # Not GRADE 50 IN ACCORDANCE, and not the list number of 4. "TYPICAL".
+      INCH_NOTE = "(?:(?<!\\.\\s)\"|''|(?!in\\s+[a-z])#{INCH_WORD}\\.?)".freeze
+      FIND_INCHES = /#{START}(?<![0-9]-)(?!\.(?<=[A-WYZa-wyz]\.))#{NUMBER}\s*#{INCH_NOTE}/i
+      # 0'-3 916 was 3 9/16: the fraction lost its slash. 10'-6 132 could also be a weight.
+      LOST_SLASH = /\A ([0-9]{1,2})(16|32|64)(?![0-9])/
       FIND_METRIC = /#{START}(?:[0-9]+\s*m\s*[0-9]+(?:\.[0-9]+)?\s*(?:mm|cm)|(?:[0-9][0-9.,]*|#{POINT})\s*(?:mm|cm|m))\b/i
 
       module_function
@@ -178,11 +182,21 @@ module BlueCollarSystems
           $1.to_i.odd? && $1.to_i < $2.to_i ? "#{$1}/#{$2}" : all
         end
         m = pattern.match(note)
-        return nil unless m
-        # In 0'-4 38/ 77z123 the second number is the next mark, not the bottom of the fraction.
-        return nil if m[0] =~ /[0-9]\/ [0-9]+\z/ && m.post_match =~ /\A[[:alpha:]]/
-        return nil if m[0] =~ /[0-9]\z/ && m.post_match =~ /\A ?\//
+        return nil if m.nil? || part_of_a_number?(m)
         read_length(m[0].sub(/[ ,.]+\z/, ''), false).inches
+      end
+
+      # True when the drawing text around a match shows that the match is not the whole.
+      def part_of_a_number?(m)
+        found, after = m[0], m.post_match
+        # In 0'-4 38/ 77z123 the second number is the next mark, not the bottom of the fraction.
+        return true if found =~ /[0-9]\/ [0-9]+\z/ && after =~ /\A[[:alpha:]]/
+        # 4 8 ' is 48 ft, printed letter by letter
+        return true if found =~ /\A[0-9] '/ && m.pre_match =~ /(?<![0-9])[0-9] \z/
+        return false unless found =~ /[0-9]\z/
+        return true if after =~ /\A ?\//
+        lost = found =~ /\/[0-9]+\z/ ? nil : LOST_SLASH.match(after)
+        !lost.nil? && lost[1].to_i.odd? && lost[1].to_i < lost[2].to_i
       end
 
       # One plain spelling: keyboard marks, lower case, ft, in, yd, mm, cm and m.

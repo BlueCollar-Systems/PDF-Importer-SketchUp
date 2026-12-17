@@ -37,7 +37,7 @@ module BlueCollarSystems
       TYPED_LABEL = /\A(?:SCALE|SCL\.?|SC\.?)(?=\s|[:=]|\z)\s*[:=]?\s*/i.freeze
       # paper = real
       TYPED_EQUATION = /\A([^=]+?)\s*=\s*([^=]+)\z/.freeze
-      # Inches: 3, 1/4, 1-1/2 or 1 1/2, with an optional inch mark (group 4).
+      # Inches: 3, 1/4, 1-1/2 or 1 1/2, with an optional inch mark.
       TYPED_INCHES = /\A(?:(\d+)\s*[- ]\s*)?(\d+(?:\.\d+)?|\.\d+)(?:\s*\/\s*(\d+(?:\.\d+)?))?\s*("|\u2033|in\.?|inch(?:es)?)?\z/i.freeze
 
       module_function
@@ -97,7 +97,7 @@ module BlueCollarSystems
           return nil unless paper > 0.0
           return positive_factor(real_text.to_f / paper)
         end
-        paper = typed_inches(paper_text, false)
+        paper = typed_inches(paper_text)
         return nil unless paper && paper > 0.0
         real = typed_real_inches(real_text)
         return nil unless real
@@ -114,21 +114,12 @@ module BlueCollarSystems
         token =~ TYPED_NUMBER ? value * 12.0 : value
       end
 
-      # Inches from 3, 1/4", 1-1/2" or 6 in; nil when the text is not that
-      # shape. With mark_required, a bare number is not read as inches.
-      def typed_inches(text, mark_required)
-        m = text.to_s.strip.match(TYPED_INCHES)
-        return nil unless m
-        return nil if mark_required && m[4].nil?
-        whole, number, denominator = m[1], m[2], m[3]
-        return nil if whole && denominator.nil?
-        value = number.to_f
-        if denominator
-          return nil unless denominator.to_f > 0.0
-          value /= denominator.to_f
-        end
-        value += whole.to_f if whole
-        value
+      # Inches from 3, 1/4", 1-1/2" or 6 in; nil when the text is not that shape
+      # or could mean two sizes (11/2).
+      def typed_inches(text)
+        token = LengthReader.plain_marks(text).sub(/''\z/, '"')
+        return nil unless token =~ TYPED_INCHES
+        LengthReader.read_bare(token.sub(/\s*(?:"|in\.?|inch(?:es)?)\z/i, '')).inches
       end
 
       def positive_factor(value)
@@ -246,7 +237,7 @@ module BlueCollarSystems
           return nil
         end
 
-        paper_in = typed_inches(paper_tok, false) ||
+        paper_in = typed_inches(paper_tok) ||
                    DimensionParser.parse_length_token(paper_tok)
         real_in = parse_feet_inches_token(real_tok) ||
                   DimensionParser.parse_length_token(real_tok)

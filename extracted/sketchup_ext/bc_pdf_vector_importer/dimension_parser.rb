@@ -80,7 +80,7 @@ module BlueCollarSystems
         end
 
         # 5. Imperial fraction/decimal with inch mark
-        imp = parse_imperial(s)
+        imp = parse_imperial(s, result.quantity)
         if imp
           result.kind = :linear
           result.value = imp
@@ -181,15 +181,16 @@ module BlueCollarSystems
       end
 
       # ── Imperial fraction/decimal ────────────────────────────────
-      def self.parse_imperial(s)
+      def self.parse_imperial(s, quantity = nil)
         # 10' - 18" was refused above. Its inches are not the length.
         return nil if LengthReader.feet?(s)
         # Fractions with no mark: 13/16, or 3 3/4 in a note
         bare = LengthReader.read_bare(s)
-        return bare.inches if bare.ok? && s.include?('/')
+        # 4-13/16 can be four holes, and 6-01/4 was 6'-0 1/4"
+        return bare.inches if bare.ok? && s.include?('/') && !quantity
         marked = LengthReader.find_inches(s)
         return marked if marked
-        note = s.match(/(?<![0-9.,\/-])[0-9]+ [0-9]+ ?\/ ?[0-9]+(?![0-9.,\/])/)
+        note = s.match(/(?<![0-9.,\/-])[0-9]+ [0-9]+ ?\/ ?[0-9]+(?![0-9.,\/]| ?(?:mm|cm|m)\b)/i)
         note ? LengthReader.read_bare(note[0]).inches : nil
       end
 

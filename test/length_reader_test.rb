@@ -56,11 +56,12 @@ class LengthReaderTest < Minitest::Test
 
   def test_lengths_as_pdf_text_prints_them
     { "EL.21'-4\"" => 256.0, "EL.9'-7\"3/8" => 115.375, "X 0'-5 34/ X 2'-1 12/" => 5.75,
-      "STD X 0'-4 38/ 77z123" => 4.375, "3'-858/" => nil, "4'-21116" => nil, '10-ft 6 in LG' => 126.0 }.each do |text, inches|
+      "STD X 0'-4 38/ 77z123" => 4.375, "3'-858/" => nil, "4'-21116" => nil, '10-ft 6 in LG' => 126.0,
+      "X 0'-5 716" => nil, "9'-8 1316" => nil, "7 2 ' 0 \"" => nil, "1/2\"=3'-0\" 3/8\"=2'-0\"" => 36.0 }.each do |text, inches|
       value = IMPORTER::LengthReader.find_feet_inches(text)
       inches ? assert_in_delta(inches, value, 1e-9, text) : assert_nil(value, text)
     end
-    ['31/2', "5'-0516"].each { |text| assert_nil linear(text), text }
+    ['31/2', "5'-0516", '6-03/4', '2. IN ALL ROOMS', '4. "NOTE" BELOW', 'GRADE 50 IN ACCORDANCE'].each { |text| assert_nil linear(text), text }
   end
 
   def test_scales
@@ -68,6 +69,12 @@ class LengthReaderTest < Minitest::Test
       assert_in_delta factor, IMPORTER::ResolvedScaleDetect.enlargement_from_text(text), 1e-9, text
       assert_in_delta factor, IMPORTER::ResolvedScaleDetect.factor_from_arch_match(IMPORTER::LengthReader.plain_marks(text))[0], 1e-9, text
     end
+  end
+
+  def test_a_scale_that_could_mean_two_sizes_is_refused
+    assert_nil IMPORTER::ResolvedScaleDetect.enlargement_from_text("11/2\"=1'-0\"")
+    assert_nil IMPORTER::ResolvedScaleDetect.factor_from_arch_match("11/2\"=1'-0\"")
+    assert_in_delta 48.0, IMPORTER::ResolvedScaleDetect.enlargement_from_text("1/4''=1'-0''"), 1e-9
   end
 
   def test_binary_pdf_text_does_not_raise
