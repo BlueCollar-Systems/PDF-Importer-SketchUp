@@ -94,6 +94,33 @@ class UnitParserTest < Minitest::Test
     assert_nil UP.parse_inches("")
   end
 
+  # The same spellings as Tag Logic and Steel Logic
+  def test_every_shop_spelling_is_one_length
+    ['10ft 6 1/2 in', '10ft - 6 1/2 in', '10 ft. 6 1/2 in.', "10'-6-1/2\"", "10\u2032-6\u00bd\u2033",
+     "10' \u2013 6 1/2\"", "10'-6 -1/2\"", '10 feet and 6 1/2 inches', '10 pies 6 1/2 pulgadas',
+     '10-6 1/2', "10'-6,5\""].each { |text| assert_in_delta 126.5, UP.parse_inches(text), 1e-9, text }
+    { '3-1/2"' => 3.5, '3,200 mm' => 3200 / 25.4, '25,4 mm' => 1.0, '.5mm' => 0.5 / 25.4,
+      '3 m 200 mm' => 3200 / 25.4, '10ft-18in' => 138.0 }.each do |text, inches|
+      assert_in_delta inches, UP.parse_inches(text), 1e-9, text
+    end
+  end
+
+  def test_text_with_two_meanings_is_refused
+    ['61/2"', "10'-61/2\"", '6 4/2"', "10' - 18\"", "10.5'-6\"", '1,250 cm', '10ft2'].each do |text|
+      assert_nil UP.parse_inches(text), text
+    end
+  end
+
+  def test_a_typed_dash_fraction_reaches_the_host_as_it_reads_it
+    seen = nil
+    host = Module.new { define_method(:to_l) { seen = to_s; 6.5 } }
+    String.send(:prepend, host)
+    assert_in_delta 6.5, UP.parse_model_units('6-1/2'), 1e-12
+    assert_equal '6 1/2', seen
+  ensure
+    host.send(:remove_method, :to_l)
+  end
+
   def test_whitespace_only_returns_nil
     assert_nil UP.parse_inches("   ")
   end
@@ -152,8 +179,8 @@ class UnitParserTest < Minitest::Test
 
   def test_unknown_units_and_trailing_junk_return_nil
     ['10bananas','10inx','10mm junk','1in trailing','1" extra',"2'-",
-      '1.2.3in','1 2','1e999','Infinity','NaN','-1mm',"1\n2", "1\0mm",
-      '1,000','1,5 mm'].each { |input| assert_nil UP.parse_inches(input),input }
+      '1.2.3in','1 20','1e999','Infinity','NaN','-1mm',"1\n2", "1\0mm",
+      '1,000','1,500 in'].each { |input| assert_nil UP.parse_inches(input),input }
   end
 
   def test_all_fraction_forms_reject_zero_denominators
@@ -163,7 +190,7 @@ class UnitParserTest < Minitest::Test
 
   def test_invalid_grammar_never_reaches_a_permissive_host_parser
     ['10bananas','1/0','0/0','2 1/0',"5' 1/0\"",'1in trailing',"2'-",
-      '1,5','1 2',"1\n2",'9'*129].each do |text|
+      '1,5','1 20',"1\n2",'9'*129].each do |text|
       input=HostInput.new(text,123.0)
       assert_nil UP.parse_model_units(input),text
       assert_equal 0,input.host_calls,text

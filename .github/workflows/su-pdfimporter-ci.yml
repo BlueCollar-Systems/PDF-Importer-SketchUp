@@ -123,6 +123,7 @@ jobs:
           ruby test/corpus_harness_test.rb
           ruby test/arc_fitter_test.rb
           ruby test/unit_parser_test.rb
+          ruby test/length_reader_test.rb
           ruby test/quick_scale_parse_test.rb
           ruby test/mesh_text_width_fidelity_test.rb
           ruby test/condensed_text_width_regression_test.rb

@@ -3,6 +3,7 @@
 #
 # Copyright 2024-2026 BlueCollar Systems — BUILT. NOT BOUGHT.
 
+require_relative 'length_reader'
 require_relative 'unit_parser'
 
 module BlueCollarSystems
@@ -54,7 +55,7 @@ module BlueCollarSystems
         return nil unless text.valid_encoding? && text.encoding.ascii_compatible?
         return nil unless text.ascii_only? || text.encoding == Encoding::UTF_8
         return nil if text =~ /[\x00-\x08\x0a-\x1f\x7f]/
-        typed = text.to_s.strip.sub(TYPED_LABEL, '')
+        typed = LengthReader.plain_marks(text).sub(TYPED_LABEL, '')
         return nil if typed.empty?
         return positive_factor(typed.to_f) if typed =~ TYPED_NUMBER
         return nil if typed.count(':') > 1 || typed.count('=') > 1
@@ -107,8 +108,7 @@ module BlueCollarSystems
       # Explicit dimensions use the strict standalone parser, including its
       # zero-denominator/unknown-unit checks, independently of model units.
       def typed_real_inches(text)
-        token = text.to_s.strip.tr("\u2032\u2033", "'\"")
-        token = token.sub(/\b(in|ft)\.\z/i, '\\1')
+        token = text.to_s.strip
         value = UnitParser.parse_inches(token)
         return nil if value.nil?
         token =~ TYPED_NUMBER ? value * 12.0 : value
@@ -150,7 +150,7 @@ module BlueCollarSystems
           raw = (txt.text || '').strip
           next if raw.empty?
 
-          scale_text = without_non_scale_context(raw)
+          scale_text = without_non_scale_context(LengthReader.plain_marks(raw))
           next if scale_text.empty?
 
           normalized = scale_text.upcase
@@ -269,18 +269,11 @@ module BlueCollarSystems
       def parse_feet_inches_token(token)
         return nil unless token
 
-        s = token.strip.upcase.gsub(/["']\z/, '')
-        m = s.match(
-          /\A(\d+(?:\.\d+)?)\s*(?:'|\u2032|FT|FEET)?\s*[-\u2013]?\s*(\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|\u2033|IN|INCH|INCHES)?\s*\z/
-        )
-        return nil unless m
-
-        feet = m[1].to_f
-        inches = m[2] ? m[2].to_f : 0.0
-        if m[3] && m[4] && m[4].to_f != 0
-          inches += m[3].to_f / m[4].to_f
-        end
-        feet * 12.0 + inches
+        # A real side with no mark is feet (1"=10).
+        whole = LengthReader.read_length(token)
+        return whole.inches if whole.ok?
+        feet = LengthReader.read_bare(token)
+        feet.ok? ? feet.inches * 12.0 : nil
       end
 
     end
